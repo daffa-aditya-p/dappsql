@@ -219,29 +219,34 @@ fn catalog_v2_persists_fk_check_default_and_serial_across_restart() {
         let err = db
             .execute("INSERT INTO employees (dept_id, min_sal, max_sal) VALUES (1, -5, 100);")
             .unwrap_err();
-        assert_eq!(err.error_code, ErrorCode::ConstraintViolation);
+        assert_eq!(err.error_code, ErrorCode::CheckViolation);
+        assert_eq!(err.sqlstate(), "23514");
 
         // 3. BOTH table-level CHECK constraints survive restart
         let err = db
             .execute("INSERT INTO employees (dept_id, min_sal, max_sal) VALUES (1, 300, 200);")
             .unwrap_err();
-        assert_eq!(err.error_code, ErrorCode::ConstraintViolation);
+        assert_eq!(err.error_code, ErrorCode::CheckViolation);
+        assert_eq!(err.sqlstate(), "23514");
         let err = db
             .execute("INSERT INTO employees (dept_id, min_sal, max_sal) VALUES (1, 100, 2000000);")
             .unwrap_err();
-        assert_eq!(err.error_code, ErrorCode::ConstraintViolation);
+        assert_eq!(err.error_code, ErrorCode::CheckViolation);
+        assert_eq!(err.sqlstate(), "23514");
 
         // 4. Child-side FOREIGN KEY survives restart
         let err = db
             .execute("INSERT INTO employees (dept_id, min_sal, max_sal) VALUES (999, 100, 200);")
             .unwrap_err();
-        assert_eq!(err.error_code, ErrorCode::ConstraintViolation);
+        assert_eq!(err.error_code, ErrorCode::ForeignKeyViolation);
+        assert_eq!(err.sqlstate(), "23503");
 
         // 5. Parent-side ON DELETE RESTRICT survives restart
         let err = db
             .execute("DELETE FROM departments WHERE id = 1;")
             .unwrap_err();
-        assert_eq!(err.error_code, ErrorCode::ConstraintViolation);
+        assert_eq!(err.error_code, ErrorCode::ForeignKeyViolation);
+        assert_eq!(err.sqlstate(), "23503");
         let depts = db
             .execute_one("SELECT COUNT(*) FROM departments;")
             .unwrap()
@@ -300,7 +305,8 @@ fn parent_side_foreign_key_actions_delete_and_update() {
 
     // Deleting org 2 triggers ON DELETE SET NULL on audit_strict.org_id (NOT NULL) -> must fail & rollback!
     let err = db.execute("DELETE FROM orgs WHERE id = 2;").unwrap_err();
-    assert_eq!(err.error_code, ErrorCode::ConstraintViolation);
+    assert_eq!(err.error_code, ErrorCode::NotNullViolation);
+    assert_eq!(err.sqlstate(), "23502");
     // Org 2, team 20, and task 200 must ALL still exist after rollback.
     let cnt = db
         .execute_one(
@@ -386,7 +392,8 @@ fn serial_sequences_default_and_crash_recovery() {
         let err = db
             .execute("INSERT INTO items (id, tag) VALUES (NULL, 'bad');")
             .unwrap_err();
-        assert_eq!(err.error_code, ErrorCode::ConstraintViolation);
+        assert_eq!(err.error_code, ErrorCode::NotNullViolation);
+        assert_eq!(err.sqlstate(), "23502");
 
         // currval & setval (note: failed INSERT above consumed big_id=4, matching PostgreSQL
         // non-transactional sequence semantics, so the next row receives big_id=5).

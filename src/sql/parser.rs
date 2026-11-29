@@ -152,6 +152,9 @@ impl Parser {
                 let name = self.parse_object_name()?;
                 Ok(Statement::DescribeTable(name))
             }
+            TokenKind::Identifier(ref s) if s.eq_ignore_ascii_case("REPLACE") => {
+                self.parse_replace().map(Statement::Insert)
+            }
             TokenKind::Identifier(ref s) if s.eq_ignore_ascii_case("GRANT") => self.parse_grant(),
             TokenKind::Identifier(ref s) if s.eq_ignore_ascii_case("REVOKE") => self.parse_revoke(),
             _ => Err(self.error("unexpected start of statement")),
@@ -618,7 +621,30 @@ impl Parser {
     fn parse_insert(&mut self) -> DqlResult<InsertStmt> {
         self.expect_keyword(Keyword::Insert)?;
         let location = self.previous().location;
-        self.expect_keyword(Keyword::Into)?;
+        let is_ignore = self.eat_ident_ci("IGNORE");
+        let _ = self.eat_keyword(Keyword::Into);
+        self.parse_insert_body(
+            location,
+            if is_ignore {
+                Some(OnConflictAction::DoNothing)
+            } else {
+                None
+            },
+        )
+    }
+
+    fn parse_replace(&mut self) -> DqlResult<InsertStmt> {
+        let location = self.current().location;
+        self.advance(); // consume REPLACE
+        let _ = self.eat_keyword(Keyword::Into);
+        self.parse_insert_body(location, Some(OnConflictAction::Replace))
+    }
+
+    fn parse_insert_body(
+        &mut self,
+        location: SourceLocation,
+        default_conflict: Option<OnConflictAction>,
+    ) -> DqlResult<InsertStmt> {
         let table = self.parse_object_name()?;
         let columns = if self.eat(TokenMatcher::LParen) {
             let cols = self.parse_identifier_list()?;
@@ -647,16 +673,29 @@ impl Parser {
         };
 
         let on_conflict = if self.eat_keyword(Keyword::On) {
-            self.expect_keyword(Keyword::Conflict)?;
-            if self.eat(TokenMatcher::LParen) {
-                let _ = self.parse_identifier_list()?;
-                self.expect(TokenMatcher::RParen)?;
+            if self.eat_keyword(Keyword::Conflict) {
+                if self.eat(TokenMatcher::LParen) {
+                    let _ = self.parse_identifier_list()?;
+                    self.expect(TokenMatcher::RParen)?;
+                }
+                self.expect_keyword(Keyword::Do)?;
+                if self.eat_keyword(Keyword::Nothing) {
+                    Some(OnConflictAction::DoNothing)
+                } else if self.eat_keyword(Keyword::Update) {
+                    self.expect_keyword(Keyword::Set)?;
+                    Some(OnConflictAction::DoUpdate(self.parse_assignment_list()?))
+                } else {
+                    return Err(self.error("expected NOTHING or UPDATE after ON CONFLICT DO"));
+                }
+            } else if self.eat_ident_ci("DUPLICATE") {
+                self.expect_keyword(Keyword::Key)?;
+                self.expect_keyword(Keyword::Update)?;
+                Some(OnConflictAction::DoUpdate(self.parse_assignment_list()?))
+            } else {
+                return Err(self.error("expected CONFLICT or DUPLICATE KEY after ON"));
             }
-            self.expect_keyword(Keyword::Do)?;
-            self.expect_keyword(Keyword::Nothing)?;
-            Some(OnConflictAction::DoNothing)
         } else {
-            None
+            default_conflict
         };
 
         let returning = if self.eat_keyword(Keyword::Returning) {
@@ -674,6 +713,22 @@ impl Parser {
             on_conflict,
             returning,
         })
+    }
+
+    fn parse_assignment_list(&mut self) -> DqlResult<Vec<Assignment>> {
+        let mut assignments = Vec::new();
+        loop {
+            let column = self.expect_identifier()?;
+            self.expect(TokenMatcher::Eq)?;
+            let value = self.parse_expr()?;
+            assignments.push(Assignment { column, value });
+            if self.matches(TokenMatcher::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(assignments)
     }
 
     fn parse_update(&mut self) -> DqlResult<UpdateStmt> {
@@ -980,11 +1035,15 @@ impl Parser {
     fn parse_limit_clause(&mut self) -> DqlResult<LimitClause> {
         if self.eat_keyword(Keyword::Limit) {
             let location = self.previous().location;
-            let limit = Some(self.expect_usize()?);
-            let offset = if self.eat_keyword(Keyword::Offset) {
-                self.expect_usize()?
+            let first = self.expect_usize()?;
+            let (limit, offset) = if self.eat(TokenMatcher::Comma) {
+                // MySQL syntax: LIMIT offset, count
+                let count = self.expect_usize()?;
+                (Some(count), first)
+            } else if self.eat_keyword(Keyword::Offset) {
+                (Some(first), self.expect_usize()?)
             } else {
-                0
+                (Some(first), 0)
             };
             Ok(LimitClause {
                 node_type: AstNodeType::LimitClause,
@@ -1118,7 +1177,7 @@ impl Parser {
     fn parse_column_def_with_fks(&mut self) -> DqlResult<(ColumnDef, Vec<TableConstraint>)> {
         let location = self.current().location;
         let name = self.expect_identifier()?;
-        let (data_type, is_serial) = self.parse_data_type_with_serial()?;
+        let (data_type, mut is_serial) = self.parse_data_type_with_serial()?;
         let mut nullable = !is_serial;
         let mut default_value = None;
         let mut is_primary_key = false;
@@ -1138,6 +1197,12 @@ impl Parser {
                 is_unique = true;
             } else if self.eat_keyword(Keyword::Unique) {
                 is_unique = true;
+            } else if self.eat_ident_ci("AUTO_INCREMENT") || self.eat_ident_ci("AUTOINCREMENT") {
+                if !data_type.is_integer() {
+                    return Err(self.error("AUTO_INCREMENT requires an integer column type"));
+                }
+                is_serial = true;
+                nullable = false;
             } else if self.eat_keyword(Keyword::Default) {
                 default_value = Some(self.parse_expr()?);
             } else if self.eat_keyword(Keyword::Check) {
@@ -1257,7 +1322,30 @@ impl Parser {
             }
             return Ok((DataType::Float64, false));
         }
-        // Handle optional length/precision modifiers like VARCHAR(255), NUMERIC(10, 2)
+        // Handle `NUMERIC` / `DECIMAL` with optional `(precision[, scale])`
+        if name.eq_ignore_ascii_case("NUMERIC") || name.eq_ignore_ascii_case("DECIMAL") {
+            if self.eat(TokenMatcher::LParen) {
+                let p_usize = self.expect_usize()?;
+                let s_usize = if self.eat(TokenMatcher::Comma) {
+                    self.expect_usize()?
+                } else {
+                    0
+                };
+                self.expect(TokenMatcher::RParen)?;
+                if p_usize == 0 || p_usize > crate::types::MAX_DECIMAL_PRECISION as usize {
+                    return Err(self.error(&format!(
+                        "NUMERIC precision must be between 1 and {}",
+                        crate::types::MAX_DECIMAL_PRECISION
+                    )));
+                }
+                if s_usize > p_usize {
+                    return Err(self.error("NUMERIC scale cannot exceed precision"));
+                }
+                return Ok((DataType::Decimal(p_usize as u8, s_usize as u8), false));
+            }
+            return Ok((DataType::Decimal(0, 0), false));
+        }
+        // Handle optional length modifiers like VARCHAR(255), INT(11)
         if self.eat(TokenMatcher::LParen) {
             while !self.matches(TokenMatcher::RParen) && !self.is_eof() {
                 self.advance();
@@ -1554,10 +1642,24 @@ impl Parser {
         match token.kind {
             TokenKind::Integer(value) => {
                 self.advance();
+                let scalar = if let Ok(v) = i32::try_from(value) {
+                    ScalarValue::Int32(v)
+                } else {
+                    ScalarValue::Int64(value)
+                };
                 Ok(Expr::Literal(LiteralExpr {
                     node_type: AstNodeType::Literal,
                     location: token.location,
-                    value: ScalarValue::Int64(value),
+                    value: scalar,
+                }))
+            }
+            TokenKind::Decimal(text) => {
+                self.advance();
+                let (mantissa, scale) = crate::types::parse_decimal(&text)?;
+                Ok(Expr::Literal(LiteralExpr {
+                    node_type: AstNodeType::Literal,
+                    location: token.location,
+                    value: ScalarValue::Decimal(mantissa, scale),
                 }))
             }
             TokenKind::Float(value) => {
@@ -1613,6 +1715,22 @@ impl Parser {
             TokenKind::Keyword(Keyword::Exists) => {
                 self.advance();
                 self.parse_exists_tail(token.location, false)
+            }
+            TokenKind::Keyword(Keyword::Values)
+                if self
+                    .peek_token(1)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::LParen)) =>
+            {
+                // MySQL `ON DUPLICATE KEY UPDATE col = VALUES(col)` -> `EXCLUDED.col`
+                self.advance();
+                self.expect(TokenMatcher::LParen)?;
+                let col = self.expect_identifier()?;
+                self.expect(TokenMatcher::RParen)?;
+                Ok(Expr::ColumnRef(ColumnRefExpr {
+                    node_type: AstNodeType::ColumnRef,
+                    location: token.location,
+                    parts: vec!["excluded".to_string(), col],
+                }))
             }
             TokenKind::Keyword(Keyword::Left) | TokenKind::Keyword(Keyword::Right)
                 if self
@@ -1716,12 +1834,21 @@ impl Parser {
         let mut vals = Vec::new();
         while !self.matches(TokenMatcher::RBracket) {
             let neg = self.eat(TokenMatcher::Minus);
-            let num = match self.current().kind {
+            let num = match &self.current().kind {
                 TokenKind::Float(f) => {
+                    let f = *f;
                     self.advance();
                     f as f32
                 }
+                TokenKind::Decimal(s) => {
+                    let f: f32 = s
+                        .parse()
+                        .map_err(|_| self.error("invalid float literal inside vector [...]"))?;
+                    self.advance();
+                    f
+                }
                 TokenKind::Integer(i) => {
+                    let i = *i;
                     self.advance();
                     i as f32
                 }
@@ -1817,7 +1944,7 @@ impl Parser {
 
     fn token_text(&self, kind: &TokenKind) -> String {
         match kind {
-            TokenKind::Identifier(s) | TokenKind::String(s) => s.clone(),
+            TokenKind::Identifier(s) | TokenKind::String(s) | TokenKind::Decimal(s) => s.clone(),
             TokenKind::Keyword(kw) => format!("{:?}", kw).to_ascii_lowercase(),
             TokenKind::Integer(n) => n.to_string(),
             TokenKind::Float(f) => f.to_string(),

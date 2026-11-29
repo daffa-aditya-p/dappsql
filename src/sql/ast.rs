@@ -266,6 +266,8 @@ pub enum InsertSource {
 #[derive(Debug, Clone, PartialEq)]
 pub enum OnConflictAction {
     DoNothing,
+    DoUpdate(Vec<Assignment>),
+    Replace,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -553,6 +555,7 @@ impl Expr {
                         format!("{}.0", s)
                     }
                 }
+                ScalarValue::Decimal(m, s) => crate::types::format_decimal(*m, *s),
                 ScalarValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
                 other => format!("'{}'", other.to_string().replace('\'', "''")),
             },

@@ -200,6 +200,11 @@ fn encode_composite_key(key: &CompositeKey, out: &mut Vec<u8>) {
                     out.extend_from_slice(&bits.to_le_bytes());
                 }
             }
+            SqlKey::Decimal(m, s) => {
+                out.push(10);
+                out.extend_from_slice(&m.to_le_bytes());
+                out.push(*s);
+            }
         }
     }
 }
@@ -312,6 +317,15 @@ fn decode_composite_key(bytes: &[u8], cursor: &mut usize) -> Option<CompositeKey
                     *cursor += 4;
                 }
                 SqlKey::Vector(v)
+            }
+            10 => {
+                if *cursor + 17 > bytes.len() {
+                    return None;
+                }
+                let m = i128::from_le_bytes(bytes[*cursor..*cursor + 16].try_into().ok()?);
+                let s = bytes[*cursor + 16];
+                *cursor += 17;
+                SqlKey::Decimal(m, s)
             }
             _ => return None,
         };

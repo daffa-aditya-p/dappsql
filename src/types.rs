@@ -12,6 +12,8 @@ pub enum DataType {
     Int64,
     Float32,
     Float64,
+    /// Exact fixed-point decimal `(precision, scale)`. `(0, 0)` represents unconstrained `NUMERIC`.
+    Decimal(u8, u8),
     Bool,
     Text,
     Bytes,
@@ -29,7 +31,8 @@ impl DataType {
             "INT32" | "INT" | "INTEGER" | "INT4" | "SERIAL" | "SERIAL4" => Some(Self::Int32),
             "INT64" | "BIGINT" | "BIGSERIAL" | "SERIAL8" => Some(Self::Int64),
             "FLOAT32" | "REAL" | "FLOAT4" | "FLOAT" => Some(Self::Float32),
-            "FLOAT64" | "DOUBLE" | "FLOAT8" | "NUMERIC" | "DECIMAL" => Some(Self::Float64),
+            "FLOAT64" | "DOUBLE" | "FLOAT8" => Some(Self::Float64),
+            "NUMERIC" | "DECIMAL" | "DEC" => Some(Self::Decimal(0, 0)),
             "BOOL" | "BOOLEAN" => Some(Self::Bool),
             "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "STRING" | "JSON" | "JSONB" => {
                 Some(Self::Text)
@@ -45,7 +48,13 @@ impl DataType {
     pub fn is_numeric(&self) -> bool {
         matches!(
             self,
-            Self::Int8 | Self::Int16 | Self::Int32 | Self::Int64 | Self::Float32 | Self::Float64
+            Self::Int8
+                | Self::Int16
+                | Self::Int32
+                | Self::Int64
+                | Self::Float32
+                | Self::Float64
+                | Self::Decimal(_, _)
         )
     }
 
@@ -55,6 +64,10 @@ impl DataType {
 
     pub fn is_float(&self) -> bool {
         matches!(self, Self::Float32 | Self::Float64)
+    }
+
+    pub fn is_decimal(&self) -> bool {
+        matches!(self, Self::Decimal(_, _))
     }
 
     /// PostgreSQL OID mapping for wire protocol compatibility.
@@ -67,10 +80,30 @@ impl DataType {
             Self::Int64 => 20,
             Self::Float32 => 700,
             Self::Float64 => 701,
+            Self::Decimal(_, _) => 1700,
             Self::Text | Self::Vector(_) => 25,
             Self::Date => 1082,
             Self::Timestamp => 1114,
             Self::Uuid => 2950,
+        }
+    }
+
+    /// Reverse PostgreSQL OID lookup for Extended Query Protocol (`Parse` / `Bind`).
+    pub fn from_pg_oid(oid: u32) -> Option<Self> {
+        match oid {
+            16 => Some(Self::Bool),
+            17 => Some(Self::Bytes),
+            20 => Some(Self::Int64),
+            21 => Some(Self::Int16),
+            23 => Some(Self::Int32),
+            700 => Some(Self::Float32),
+            701 => Some(Self::Float64),
+            1700 => Some(Self::Decimal(0, 0)),
+            1082 => Some(Self::Date),
+            1114 | 1184 => Some(Self::Timestamp),
+            2950 => Some(Self::Uuid),
+            18 | 19 | 25 | 114 | 1042 | 1043 | 3802 => Some(Self::Text),
+            _ => None,
         }
     }
 
@@ -82,6 +115,8 @@ impl DataType {
             Self::Int64 => "INT64".to_string(),
             Self::Float32 => "FLOAT32".to_string(),
             Self::Float64 => "FLOAT64".to_string(),
+            Self::Decimal(0, 0) => "NUMERIC".to_string(),
+            Self::Decimal(p, s) => format!("NUMERIC({},{})", p, s),
             Self::Bool => "BOOL".to_string(),
             Self::Text => "TEXT".to_string(),
             Self::Bytes => "BYTES".to_string(),
@@ -98,6 +133,7 @@ impl DataType {
         match (a, b) {
             (Float64, _) | (_, Float64) => Float64,
             (Float32, _) | (_, Float32) => Float64,
+            (Decimal(_, _), _) | (_, Decimal(_, _)) => Decimal(0, 0),
             (Int64, _) | (_, Int64) => Int64,
             (Int32, _) | (_, Int32) => Int32,
             (Int16, _) | (_, Int16) => Int16,
@@ -123,6 +159,11 @@ impl DataType {
             Self::Vector(d) => {
                 out.push(13);
                 out.extend_from_slice(&(*d as u32).to_le_bytes());
+            }
+            Self::Decimal(p, s) => {
+                out.push(14);
+                out.push(*p);
+                out.push(*s);
             }
         }
     }
@@ -159,6 +200,16 @@ impl DataType {
                 let dim = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
                 Ok((Self::Vector(dim), 5))
             }
+            14 => {
+                if bytes.len() < 3 {
+                    return Err(crate::dql_err!(
+                        ErrorCode::StorageError,
+                        "data_type::decode",
+                        "truncated decimal precision/scale"
+                    ));
+                }
+                Ok((Self::Decimal(bytes[1], bytes[2]), 3))
+            }
             tag => Err(crate::dql_err!(
                 ErrorCode::StorageError,
                 "data_type::decode",
@@ -177,6 +228,8 @@ pub enum ScalarValue {
     Int64(i64),
     Float32(f32),
     Float64(f64),
+    /// Exact fixed-point decimal `(mantissa, scale)` representing `mantissa * 10^(-scale)`.
+    Decimal(i128, u8),
     Bool(bool),
     Text(String),
     Bytes(Vec<u8>),
@@ -197,6 +250,7 @@ impl ScalarValue {
             Self::Int64(_) => Some(DataType::Int64),
             Self::Float32(_) => Some(DataType::Float32),
             Self::Float64(_) => Some(DataType::Float64),
+            Self::Decimal(_, _) => Some(DataType::Decimal(0, 0)),
             Self::Bool(_) => Some(DataType::Bool),
             Self::Text(_) => Some(DataType::Text),
             Self::Bytes(_) => Some(DataType::Bytes),
@@ -225,6 +279,18 @@ impl ScalarValue {
     }
 
     #[inline]
+    pub fn as_decimal(&self) -> Option<(i128, u8)> {
+        match self {
+            Self::Int8(v) => Some((*v as i128, 0)),
+            Self::Int16(v) => Some((*v as i128, 0)),
+            Self::Int32(v) => Some((*v as i128, 0)),
+            Self::Int64(v) => Some((*v as i128, 0)),
+            Self::Decimal(m, s) => Some((*m, *s)),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Int8(v) => Some(*v as f64),
@@ -233,12 +299,13 @@ impl ScalarValue {
             Self::Int64(v) => Some(*v as f64),
             Self::Float32(v) => Some(*v as f64),
             Self::Float64(v) => Some(*v),
+            Self::Decimal(m, s) => Some(decimal_to_f64(*m, *s)),
             _ => None,
         }
     }
 
     /// Compare two non-NULL scalar values with exact numeric promotion semantics.
-    /// Widens `f32 -> f64` (never narrows `f64 -> f32`) and handles `i64` vs `f64` accurately.
+    /// Preserves exact Decimal comparisons, widens `f32 -> f64`, and handles `i64` vs `f64` accurately.
     pub fn compare(&self, other: &Self) -> DqlResult<Ordering> {
         use ScalarValue::*;
         match (self, other) {
@@ -255,6 +322,14 @@ impl ScalarValue {
             // Mixed integer paths -> widen to i64
             (a, b) if a.as_i64().is_some() && b.as_i64().is_some() => {
                 Ok(a.as_i64().unwrap().cmp(&b.as_i64().unwrap()))
+            }
+            // Exact Decimal vs Decimal / Int comparisons (never loses precision through f64)
+            (Decimal(m1, s1), Decimal(m2, s2)) => Ok(cmp_decimal(*m1, *s1, *m2, *s2)),
+            (Decimal(m, s), b) if b.as_i64().is_some() => {
+                Ok(cmp_decimal(*m, *s, b.as_i64().unwrap() as i128, 0))
+            }
+            (a, Decimal(m, s)) if a.as_i64().is_some() => {
+                Ok(cmp_decimal(a.as_i64().unwrap() as i128, 0, *m, *s))
             }
             // Exact i64 vs f64 comparison (avoids precision loss above 2^53)
             (Int64(a), Float64(b)) => Ok(cmp_i64_f64(*a, *b)),
@@ -315,6 +390,10 @@ impl ScalarValue {
             return Ok(Self::Null);
         }
         match (self, target) {
+            (Self::Decimal(m, s), DataType::Decimal(p, ts)) => {
+                let (rm, rs) = decimal_fit_column(*m, *s, *p, *ts)?;
+                Ok(Self::Decimal(rm, rs))
+            }
             (v, t) if v.data_type().as_ref() == Some(t) => Ok(v.clone()),
             (_, DataType::Text) => Ok(Self::Text(self.to_string())),
             (v, DataType::Int8) => {
@@ -353,6 +432,11 @@ impl ScalarValue {
             (v, DataType::Int64) => Ok(Self::Int64(v.to_i64_strict()?)),
             (v, DataType::Float32) => Ok(Self::Float32(v.to_f64_strict()? as f32)),
             (v, DataType::Float64) => Ok(Self::Float64(v.to_f64_strict()?)),
+            (v, DataType::Decimal(p, ts)) => {
+                let (m, s) = v.to_decimal_strict()?;
+                let (rm, rs) = decimal_fit_column(m, s, *p, *ts)?;
+                Ok(Self::Decimal(rm, rs))
+            }
             (Self::Bool(b), DataType::Bool) => Ok(Self::Bool(*b)),
             (Self::Text(s), DataType::Bool) => match s.trim().to_ascii_lowercase().as_str() {
                 "true" | "t" | "1" | "yes" | "on" => Ok(Self::Bool(true)),
@@ -365,7 +449,13 @@ impl ScalarValue {
                 )),
             },
             (v, DataType::Bool) if v.as_i64().is_some() => Ok(Self::Bool(v.as_i64().unwrap() != 0)),
-            (Self::Text(s), DataType::Bytes) => Ok(Self::Bytes(s.as_bytes().to_vec())),
+            (Self::Text(s), DataType::Bytes) => {
+                if let Some(hex) = s.strip_prefix("\\x").or_else(|| s.strip_prefix("\\X")) {
+                    parse_hex_bytes(hex).map(Self::Bytes)
+                } else {
+                    Ok(Self::Bytes(s.as_bytes().to_vec()))
+                }
+            }
             (Self::Text(s), DataType::Date) => parse_iso_date(s).map(Self::Date),
             (Self::Int32(d), DataType::Date) => Ok(Self::Date(*d)),
             (Self::Int64(d), DataType::Date) => Ok(Self::Date(*d as i32)),
@@ -395,6 +485,16 @@ impl ScalarValue {
             Self::Int64(v) => Ok(*v),
             Self::Float32(v) => Ok(*v as i64),
             Self::Float64(v) => Ok(*v as i64),
+            Self::Decimal(m, s) => {
+                let rounded = decimal_rescale(*m, *s, 0)?;
+                i64::try_from(rounded).map_err(|_| {
+                    crate::dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "scalar::cast",
+                        "decimal value out of range for INT64"
+                    )
+                })
+            }
             Self::Bool(b) => Ok(i64::from(*b)),
             Self::Text(s) => s.trim().parse::<i64>().map_err(|_| {
                 crate::dql_err!(
@@ -421,6 +521,7 @@ impl ScalarValue {
             Self::Int64(v) => Ok(*v as f64),
             Self::Float32(v) => Ok(*v as f64),
             Self::Float64(v) => Ok(*v),
+            Self::Decimal(m, s) => Ok(decimal_to_f64(*m, *s)),
             Self::Text(s) => s.trim().parse::<f64>().map_err(|_| {
                 crate::dql_err!(
                     ErrorCode::TypeError,
@@ -438,6 +539,44 @@ impl ScalarValue {
         }
     }
 
+    fn to_decimal_strict(&self) -> DqlResult<(i128, u8)> {
+        match self {
+            Self::Int8(v) => Ok((*v as i128, 0)),
+            Self::Int16(v) => Ok((*v as i128, 0)),
+            Self::Int32(v) => Ok((*v as i128, 0)),
+            Self::Int64(v) => Ok((*v as i128, 0)),
+            Self::Decimal(m, s) => Ok((*m, *s)),
+            Self::Float32(v) => {
+                if !v.is_finite() {
+                    return Err(crate::dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "scalar::cast",
+                        "cannot cast non-finite float to NUMERIC"
+                    ));
+                }
+                parse_decimal(&v.to_string())
+            }
+            Self::Float64(v) => {
+                if !v.is_finite() {
+                    return Err(crate::dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "scalar::cast",
+                        "cannot cast non-finite float to NUMERIC"
+                    ));
+                }
+                parse_decimal(&v.to_string())
+            }
+            Self::Text(s) => parse_decimal(s),
+            Self::Bool(b) => Ok((i128::from(*b), 0)),
+            _ => Err(crate::dql_err!(
+                ErrorCode::TypeError,
+                "scalar::cast",
+                "cannot cast {:?} to NUMERIC",
+                self.data_type()
+            )),
+        }
+    }
+
     /// Convert to canonical hashable/orderable key for HashJoin, HashAggregate, DISTINCT, and B+Tree indexes.
     pub fn to_key(&self) -> SqlKey {
         match self {
@@ -449,6 +588,7 @@ impl ScalarValue {
             Self::Int64(v) => SqlKey::Int(*v),
             Self::Float32(v) => SqlKey::from_f64(*v as f64),
             Self::Float64(v) => SqlKey::from_f64(*v),
+            Self::Decimal(m, s) => SqlKey::from_decimal(*m, *s),
             Self::Text(s) => SqlKey::Text(s.clone()),
             Self::Bytes(b) => SqlKey::Bytes(b.clone()),
             Self::Date(d) => SqlKey::Date(*d),
@@ -468,6 +608,7 @@ impl Display for ScalarValue {
             Self::Int64(v) => write!(f, "{}", v),
             Self::Float32(v) => write!(f, "{}", v),
             Self::Float64(v) => write!(f, "{}", v),
+            Self::Decimal(m, s) => write!(f, "{}", format_decimal(*m, *s)),
             Self::Bool(v) => write!(f, "{}", if *v { "true" } else { "false" }),
             Self::Text(v) => write!(f, "{}", v),
             Self::Bytes(v) => {
@@ -515,7 +656,7 @@ impl Display for ScalarValue {
 }
 
 /// Canonical, type-safe, hashable and totally-ordered key.
-/// - Unifies Int8/Int16/Int32/Int64 so joins between INT32 and INT64 match cleanly.
+/// - Unifies Int8/Int16/Int32/Int64 (and exact integer Decimals) so joins match cleanly.
 /// - Never collides integers with text (unlike stringifying keys).
 /// - Normalizes `-0.0` to `+0.0` and canonicalizes NaN for deterministic hashing & B+Tree ordering.
 #[derive(Debug, Clone)]
@@ -523,7 +664,8 @@ pub enum SqlKey {
     Null,
     Bool(bool),
     Int(i64),
-    Float(u64), // canonical f64 bits
+    Float(u64),        // canonical f64 bits
+    Decimal(i128, u8), // normalized (trailing fractional zeros stripped)
     Text(String),
     Bytes(Vec<u8>),
     Date(i32),
@@ -545,6 +687,17 @@ impl SqlKey {
     }
 
     #[inline]
+    pub fn from_decimal(m: i128, s: u8) -> Self {
+        let (nm, ns) = decimal_normalize(m, s);
+        if ns == 0
+            && let Ok(i) = i64::try_from(nm)
+        {
+            return Self::Int(i);
+        }
+        Self::Decimal(nm, ns)
+    }
+
+    #[inline]
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
@@ -555,6 +708,7 @@ impl SqlKey {
             Self::Bool(_) => 1,
             Self::Int(_) => 2,
             Self::Float(_) => 3,
+            Self::Decimal(_, _) => 3,
             Self::Text(_) => 4,
             Self::Bytes(_) => 5,
             Self::Date(_) => 6,
@@ -573,6 +727,21 @@ impl PartialEq for SqlKey {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Float(a), Self::Float(b)) => a == b,
+            (Self::Decimal(m1, s1), Self::Decimal(m2, s2)) => {
+                cmp_decimal(*m1, *s1, *m2, *s2) == Ordering::Equal
+            }
+            (Self::Int(a), Self::Decimal(m, s)) => {
+                cmp_decimal(*a as i128, 0, *m, *s) == Ordering::Equal
+            }
+            (Self::Decimal(m, s), Self::Int(b)) => {
+                cmp_decimal(*m, *s, *b as i128, 0) == Ordering::Equal
+            }
+            (Self::Decimal(m, s), Self::Float(b)) => {
+                cmp_f64_total(decimal_to_f64(*m, *s), f64::from_bits(*b)) == Ordering::Equal
+            }
+            (Self::Float(a), Self::Decimal(m, s)) => {
+                cmp_f64_total(f64::from_bits(*a), decimal_to_f64(*m, *s)) == Ordering::Equal
+            }
             (Self::Int(a), Self::Float(b)) => {
                 cmp_i64_f64(*a, f64::from_bits(*b)) == Ordering::Equal
             }
@@ -601,7 +770,7 @@ impl Hash for SqlKey {
                 b.hash(state);
             }
             Self::Int(i) => {
-                // Hash integral floats identically to Int if exact integer.
+                // Hash integral floats and decimals identically to Int if exact integer.
                 2u8.hash(state);
                 i.hash(state);
             }
@@ -617,6 +786,19 @@ impl Hash for SqlKey {
                 } else {
                     3u8.hash(state);
                     bits.hash(state);
+                }
+            }
+            Self::Decimal(m, s) => {
+                let (nm, ns) = decimal_normalize(*m, *s);
+                if ns == 0
+                    && let Ok(i) = i64::try_from(nm)
+                {
+                    2u8.hash(state);
+                    i.hash(state);
+                } else {
+                    10u8.hash(state);
+                    nm.hash(state);
+                    ns.hash(state);
                 }
             }
             Self::Text(s) => {
@@ -662,6 +844,15 @@ impl Ord for SqlKey {
             (Self::Float(a), Self::Float(b)) => {
                 cmp_f64_total(f64::from_bits(*a), f64::from_bits(*b))
             }
+            (Self::Decimal(m1, s1), Self::Decimal(m2, s2)) => cmp_decimal(*m1, *s1, *m2, *s2),
+            (Self::Int(a), Self::Decimal(m, s)) => cmp_decimal(*a as i128, 0, *m, *s),
+            (Self::Decimal(m, s), Self::Int(b)) => cmp_decimal(*m, *s, *b as i128, 0),
+            (Self::Decimal(m, s), Self::Float(b)) => {
+                cmp_f64_total(decimal_to_f64(*m, *s), f64::from_bits(*b))
+            }
+            (Self::Float(a), Self::Decimal(m, s)) => {
+                cmp_f64_total(f64::from_bits(*a), decimal_to_f64(*m, *s))
+            }
             (Self::Int(a), Self::Float(b)) => cmp_i64_f64(*a, f64::from_bits(*b)),
             (Self::Float(a), Self::Int(b)) => cmp_i64_f64(*b, f64::from_bits(*a)).reverse(),
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
@@ -687,6 +878,443 @@ impl CompositeKey {
     pub fn has_null(&self) -> bool {
         self.0.iter().any(SqlKey::is_null)
     }
+}
+
+// =============================================================================
+// Exact Fixed-Point Decimal (NUMERIC / DECIMAL) Engine (up to 38 digits, i128)
+// =============================================================================
+
+pub const MAX_DECIMAL_PRECISION: u8 = 38;
+pub const MAX_DECIMAL_SCALE: u8 = 38;
+
+#[inline]
+pub fn pow10_i128(exp: u8) -> Option<i128> {
+    if exp > 38 {
+        None
+    } else {
+        10_i128.checked_pow(exp as u32)
+    }
+}
+
+#[inline]
+pub fn pow10_u128(exp: u8) -> Option<u128> {
+    if exp > 38 {
+        None
+    } else {
+        10_u128.checked_pow(exp as u32)
+    }
+}
+
+/// Strip trailing fractional zeros for canonical hashing/indexing (`1.50` -> `(15, 1)`, `0.00` -> `(0, 0)`).
+#[inline]
+pub fn decimal_normalize(mut mantissa: i128, mut scale: u8) -> (i128, u8) {
+    if mantissa == 0 {
+        return (0, 0);
+    }
+    while scale > 0 && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    (mantissa, scale)
+}
+
+/// Parse exact decimal string (e.g. `"0.1"`, `"-1234.5600"`, `"42"`) without ever using IEEE-754 floats.
+pub fn parse_decimal(s: &str) -> DqlResult<(i128, u8)> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(crate::dql_err!(
+            ErrorCode::TypeError,
+            "decimal::parse",
+            "cannot parse empty string as NUMERIC"
+        ));
+    }
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, trimmed)
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (rest, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(crate::dql_err!(
+            ErrorCode::TypeError,
+            "decimal::parse",
+            "invalid NUMERIC literal '{}'",
+            s
+        ));
+    }
+    if frac_part.len() > MAX_DECIMAL_SCALE as usize {
+        return Err(crate::dql_err!(
+            ErrorCode::NumericOverflow,
+            "decimal::parse",
+            "NUMERIC scale exceeds maximum ({}) in '{}'",
+            MAX_DECIMAL_SCALE,
+            s
+        ));
+    }
+    let scale = frac_part.len() as u8;
+    let mut acc: u128 = 0;
+    for b in int_part.bytes().chain(frac_part.bytes()) {
+        let d = (b - b'0') as u128;
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(d))
+            .ok_or_else(|| {
+                crate::dql_err!(
+                    ErrorCode::NumericOverflow,
+                    "decimal::parse",
+                    "NUMERIC literal '{}' overflows 128-bit precision",
+                    s
+                )
+            })?;
+    }
+    let mantissa: i128 = if neg {
+        if acc == (i128::MAX as u128) + 1 {
+            i128::MIN
+        } else if acc <= i128::MAX as u128 {
+            -(acc as i128)
+        } else {
+            return Err(crate::dql_err!(
+                ErrorCode::NumericOverflow,
+                "decimal::parse",
+                "NUMERIC literal '{}' overflows 128-bit precision",
+                s
+            ));
+        }
+    } else {
+        i128::try_from(acc).map_err(|_| {
+            crate::dql_err!(
+                ErrorCode::NumericOverflow,
+                "decimal::parse",
+                "NUMERIC literal '{}' overflows 128-bit precision",
+                s
+            )
+        })?
+    };
+    Ok((mantissa, scale))
+}
+
+/// Format exact decimal preserving declared trailing zeros (`(12345, 2)` -> `"123.45"`, `(3, 1)` -> `"0.3"`).
+pub fn format_decimal(mantissa: i128, scale: u8) -> String {
+    if scale == 0 {
+        return mantissa.to_string();
+    }
+    let neg = mantissa < 0;
+    let abs_u = mantissa.unsigned_abs();
+    if let Some(factor) = pow10_u128(scale) {
+        let int_part = abs_u / factor;
+        let frac_part = abs_u % factor;
+        format!(
+            "{}{}.{:0width$}",
+            if neg { "-" } else { "" },
+            int_part,
+            frac_part,
+            width = scale as usize
+        )
+    } else {
+        let digits = abs_u.to_string();
+        let sc = scale as usize;
+        let pad = sc.saturating_sub(digits.len());
+        format!(
+            "{}0.{}{}",
+            if neg { "-" } else { "" },
+            "0".repeat(pad),
+            digits
+        )
+    }
+}
+
+#[inline]
+pub fn decimal_to_f64(mantissa: i128, scale: u8) -> f64 {
+    if scale == 0 {
+        mantissa as f64
+    } else {
+        (mantissa as f64) / 10_f64.powi(scale as i32)
+    }
+}
+
+/// Rescale `(mantissa, from_scale)` to `to_scale` using PostgreSQL half-away-from-zero rounding.
+pub fn decimal_rescale(mantissa: i128, from_scale: u8, to_scale: u8) -> DqlResult<i128> {
+    if from_scale == to_scale {
+        return Ok(mantissa);
+    }
+    if to_scale > from_scale {
+        let diff = to_scale - from_scale;
+        let factor = pow10_i128(diff).ok_or_else(|| {
+            crate::dql_err!(
+                ErrorCode::NumericOverflow,
+                "decimal::rescale",
+                "NUMERIC scale overflow"
+            )
+        })?;
+        mantissa.checked_mul(factor).ok_or_else(|| {
+            crate::dql_err!(
+                ErrorCode::NumericOverflow,
+                "decimal::rescale",
+                "NUMERIC overflow during rescaling"
+            )
+        })
+    } else {
+        let diff = from_scale - to_scale;
+        let Some(factor) = pow10_u128(diff) else {
+            return Ok(0);
+        };
+        let neg = mantissa < 0;
+        let abs_u = mantissa.unsigned_abs();
+        let mut q = abs_u / factor;
+        let r = abs_u % factor;
+        if r.saturating_mul(2) >= factor {
+            q = q.checked_add(1).ok_or_else(|| {
+                crate::dql_err!(
+                    ErrorCode::NumericOverflow,
+                    "decimal::rescale",
+                    "NUMERIC overflow during rounding"
+                )
+            })?;
+        }
+        if neg {
+            if q == (i128::MAX as u128) + 1 {
+                Ok(i128::MIN)
+            } else {
+                i128::try_from(q).map(|v| -v).map_err(|_| {
+                    crate::dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "decimal::rescale",
+                        "NUMERIC overflow during rounding"
+                    )
+                })
+            }
+        } else {
+            i128::try_from(q).map_err(|_| {
+                crate::dql_err!(
+                    ErrorCode::NumericOverflow,
+                    "decimal::rescale",
+                    "NUMERIC overflow during rounding"
+                )
+            })
+        }
+    }
+}
+
+/// Fit a decimal into a column `NUMERIC(precision, scale)` (where `precision == 0` is unconstrained).
+pub fn decimal_fit_column(
+    mantissa: i128,
+    scale: u8,
+    precision: u8,
+    target_scale: u8,
+) -> DqlResult<(i128, u8)> {
+    if precision == 0 {
+        return Ok((mantissa, scale));
+    }
+    let rescaled = decimal_rescale(mantissa, scale, target_scale)?;
+    if let Some(limit) = pow10_u128(precision)
+        && rescaled.unsigned_abs() >= limit
+    {
+        return Err(crate::dql_err!(
+            ErrorCode::NumericOverflow,
+            "decimal::fit",
+            "numeric field overflow: value {} exceeds NUMERIC({},{})",
+            format_decimal(rescaled, target_scale),
+            precision,
+            target_scale
+        ));
+    }
+    Ok((rescaled, target_scale))
+}
+
+/// Exact overflow-free total comparison of two decimals via Euclidean integer+fraction split.
+pub fn cmp_decimal(m1: i128, s1: u8, m2: i128, s2: u8) -> Ordering {
+    if s1 == s2 {
+        return m1.cmp(&m2);
+    }
+    let (m1, s1) = decimal_normalize(m1, s1);
+    let (m2, s2) = decimal_normalize(m2, s2);
+    if s1 == s2 {
+        return m1.cmp(&m2);
+    }
+    let f1 = pow10_i128(s1).unwrap_or(1);
+    let f2 = pow10_i128(s2).unwrap_or(1);
+    let q1 = m1.div_euclid(f1);
+    let q2 = m2.div_euclid(f2);
+    match q1.cmp(&q2) {
+        Ordering::Equal => {
+            let r1 = m1.rem_euclid(f1);
+            let r2 = m2.rem_euclid(f2);
+            if s1 < s2 {
+                let mult = pow10_i128(s2 - s1).unwrap_or(1);
+                r1.saturating_mul(mult).cmp(&r2)
+            } else {
+                let mult = pow10_i128(s1 - s2).unwrap_or(1);
+                r1.cmp(&r2.saturating_mul(mult))
+            }
+        }
+        other => other,
+    }
+}
+
+pub fn decimal_add(m1: i128, s1: u8, m2: i128, s2: u8) -> DqlResult<(i128, u8)> {
+    let s = s1.max(s2);
+    let a = decimal_rescale(m1, s1, s)?;
+    let b = decimal_rescale(m2, s2, s)?;
+    let sum = a.checked_add(b).ok_or_else(|| {
+        crate::dql_err!(
+            ErrorCode::NumericOverflow,
+            "decimal::add",
+            "NUMERIC overflow"
+        )
+    })?;
+    Ok((sum, s))
+}
+
+pub fn decimal_sub(m1: i128, s1: u8, m2: i128, s2: u8) -> DqlResult<(i128, u8)> {
+    let s = s1.max(s2);
+    let a = decimal_rescale(m1, s1, s)?;
+    let b = decimal_rescale(m2, s2, s)?;
+    let diff = a.checked_sub(b).ok_or_else(|| {
+        crate::dql_err!(
+            ErrorCode::NumericOverflow,
+            "decimal::sub",
+            "NUMERIC overflow"
+        )
+    })?;
+    Ok((diff, s))
+}
+
+pub fn decimal_mul(m1: i128, s1: u8, m2: i128, s2: u8) -> DqlResult<(i128, u8)> {
+    if let Some(s) = s1.checked_add(s2)
+        && s <= MAX_DECIMAL_SCALE
+        && let Some(prod) = m1.checked_mul(m2)
+    {
+        return Ok((prod, s));
+    }
+    let (n1, ns1) = decimal_normalize(m1, s1);
+    let (n2, ns2) = decimal_normalize(m2, s2);
+    let s = ns1.saturating_add(ns2);
+    if s <= MAX_DECIMAL_SCALE
+        && let Some(prod) = n1.checked_mul(n2)
+    {
+        return Ok((prod, s));
+    }
+    Err(crate::dql_err!(
+        ErrorCode::NumericOverflow,
+        "decimal::mul",
+        "NUMERIC multiplication overflow"
+    ))
+}
+
+pub fn decimal_div(m1: i128, s1: u8, m2: i128, s2: u8) -> DqlResult<(i128, u8)> {
+    if m2 == 0 {
+        return Err(crate::dql_err!(
+            ErrorCode::DivisionByZero,
+            "decimal::div",
+            "division by zero"
+        ));
+    }
+    if m1 == 0 {
+        return Ok((0, s1.max(s2)));
+    }
+    let min_scale = s1.max(s2);
+    let (n1, ns1) = decimal_normalize(m1, s1);
+    let (n2, ns2) = decimal_normalize(m2, s2);
+    let mut target_s = (min_scale.saturating_add(6)).clamp(6, 16);
+    loop {
+        let shift = (target_s as i32) + (ns2 as i32) - (ns1 as i32);
+        let scaled_num = if shift >= 0 {
+            pow10_i128(shift as u8).and_then(|f| n1.checked_mul(f))
+        } else {
+            decimal_rescale(n1, (-shift) as u8, 0).ok()
+        };
+        if let Some(num) = scaled_num {
+            let neg = (num < 0) ^ (n2 < 0);
+            let a = num.unsigned_abs();
+            let b = n2.unsigned_abs();
+            let mut q = a / b;
+            let r = a % b;
+            if r.saturating_mul(2) >= b {
+                q = q.checked_add(1).ok_or_else(|| {
+                    crate::dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "decimal::div",
+                        "NUMERIC division overflow"
+                    )
+                })?;
+            }
+            let mut signed_q = if neg {
+                -(i128::try_from(q).map_err(|_| {
+                    crate::dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "decimal::div",
+                        "NUMERIC division overflow"
+                    )
+                })?)
+            } else {
+                i128::try_from(q).map_err(|_| {
+                    crate::dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "decimal::div",
+                        "NUMERIC division overflow"
+                    )
+                })?
+            };
+            let mut out_s = target_s;
+            while out_s > min_scale && signed_q % 10 == 0 {
+                signed_q /= 10;
+                out_s -= 1;
+            }
+            return Ok((signed_q, out_s));
+        }
+        if target_s == 0 {
+            return Err(crate::dql_err!(
+                ErrorCode::NumericOverflow,
+                "decimal::div",
+                "NUMERIC division overflow"
+            ));
+        }
+        target_s -= 1;
+    }
+}
+
+pub fn decimal_rem(m1: i128, s1: u8, m2: i128, s2: u8) -> DqlResult<(i128, u8)> {
+    if m2 == 0 {
+        return Err(crate::dql_err!(
+            ErrorCode::DivisionByZero,
+            "decimal::rem",
+            "modulo by zero"
+        ));
+    }
+    let s = s1.max(s2);
+    let a = decimal_rescale(m1, s1, s)?;
+    let b = decimal_rescale(m2, s2, s)?;
+    Ok((a % b, s))
+}
+
+pub fn parse_hex_bytes(hex: &str) -> DqlResult<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(crate::dql_err!(
+            ErrorCode::TypeError,
+            "bytes::parse",
+            "invalid hex bytea length"
+        ));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        let byte = u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| {
+            crate::dql_err!(
+                ErrorCode::TypeError,
+                "bytes::parse",
+                "invalid hex character in bytea"
+            )
+        })?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 #[inline]
@@ -947,6 +1575,35 @@ mod tests {
         let big = ScalarValue::Int64(9_007_199_254_740_993); // 2^53 + 1
         let flt = ScalarValue::Float64(9_007_199_254_740_992.0); // 2^53
         assert_eq!(big.compare(&flt).unwrap(), Ordering::Greater);
+    }
+
+    #[test]
+    fn exact_decimal_arithmetic_rounding_and_keys() {
+        let (m1, s1) = parse_decimal("0.1").unwrap();
+        let (m2, s2) = parse_decimal("0.2").unwrap();
+        let (sum_m, sum_s) = decimal_add(m1, s1, m2, s2).unwrap();
+        assert_eq!(format_decimal(sum_m, sum_s), "0.3");
+
+        assert_eq!(
+            format_decimal(decimal_fit_column(12345, 3, 10, 2).unwrap().0, 2),
+            "12.35"
+        );
+        assert_eq!(
+            format_decimal(decimal_fit_column(-12345, 3, 10, 2).unwrap().0, 2),
+            "-12.35"
+        );
+        assert_eq!(
+            decimal_fit_column(100_000, 2, 5, 2).unwrap_err().error_code,
+            ErrorCode::NumericOverflow
+        );
+        assert_eq!(
+            ScalarValue::Decimal(4200, 2).to_key(),
+            ScalarValue::Int32(42).to_key()
+        );
+        assert_eq!(
+            ScalarValue::Decimal(150, 2).to_key(),
+            ScalarValue::Decimal(15, 1).to_key()
+        );
     }
 
     #[test]

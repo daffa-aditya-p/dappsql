@@ -398,6 +398,11 @@ fn write_scalar<W: Write>(w: &mut W, val: &ScalarValue) -> DqlResult<()> {
                 w.write_all(&f.to_bits().to_le_bytes()).map_err(io_err)?;
             }
         }
+        ScalarValue::Decimal(m, s) => {
+            w.write_all(&[14]).map_err(io_err)?;
+            w.write_all(&m.to_le_bytes()).map_err(io_err)?;
+            w.write_all(&[*s]).map_err(io_err)?;
+        }
     }
     Ok(())
 }
@@ -493,6 +498,13 @@ fn read_scalar<R: Read>(r: &mut R) -> DqlResult<ScalarValue> {
                 out.push(f32::from_bits(u32::from_le_bytes(b)));
             }
             Ok(ScalarValue::Vector(out))
+        }
+        14 => {
+            let mut m = [0u8; 16];
+            let mut s = [0u8; 1];
+            r.read_exact(&mut m).map_err(io_err)?;
+            r.read_exact(&mut s).map_err(io_err)?;
+            Ok(ScalarValue::Decimal(i128::from_le_bytes(m), s[0]))
         }
         other => Err(dql_err!(
             ErrorCode::IoError,

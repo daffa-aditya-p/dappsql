@@ -66,6 +66,11 @@ pub enum ColumnVector {
         values: Vec<f64>,
         valid: Vec<bool>,
     },
+    Decimal {
+        mantissas: Vec<i128>,
+        scales: Vec<u8>,
+        valid: Vec<bool>,
+    },
     Bool {
         values: Vec<bool>,
         valid: Vec<bool>,
@@ -123,6 +128,11 @@ impl ColumnVector {
                 values: Vec::with_capacity(cap),
                 valid: Vec::with_capacity(cap),
             },
+            DataType::Decimal(_, _) => Self::Decimal {
+                mantissas: Vec::with_capacity(cap),
+                scales: Vec::with_capacity(cap),
+                valid: Vec::with_capacity(cap),
+            },
             DataType::Bool => Self::Bool {
                 values: Vec::with_capacity(cap),
                 valid: Vec::with_capacity(cap),
@@ -162,6 +172,7 @@ impl ColumnVector {
             Self::Int64 { .. } => DataType::Int64,
             Self::Float32 { .. } => DataType::Float32,
             Self::Float64 { .. } => DataType::Float64,
+            Self::Decimal { .. } => DataType::Decimal(0, 0),
             Self::Bool { .. } => DataType::Bool,
             Self::Text { .. } => DataType::Text,
             Self::Bytes { .. } => DataType::Bytes,
@@ -183,6 +194,7 @@ impl ColumnVector {
             | Self::Int64 { valid, .. }
             | Self::Float32 { valid, .. }
             | Self::Float64 { valid, .. }
+            | Self::Decimal { valid, .. }
             | Self::Bool { valid, .. }
             | Self::Text { valid, .. }
             | Self::Bytes { valid, .. }
@@ -255,6 +267,48 @@ impl ColumnVector {
             (Self::Float64 { values, valid }, ScalarValue::Null) => {
                 values.push(0.0);
                 valid.push(false);
+            }
+            (
+                Self::Decimal {
+                    mantissas,
+                    scales,
+                    valid,
+                },
+                ScalarValue::Decimal(m, s),
+            ) => {
+                mantissas.push(m);
+                scales.push(s);
+                valid.push(true);
+            }
+            (
+                Self::Decimal {
+                    mantissas,
+                    scales,
+                    valid,
+                },
+                ScalarValue::Null,
+            ) => {
+                mantissas.push(0);
+                scales.push(0);
+                valid.push(false);
+            }
+            (
+                Self::Decimal {
+                    mantissas,
+                    scales,
+                    valid,
+                },
+                v,
+            ) => {
+                if let Some((m, s)) = v.as_decimal() {
+                    mantissas.push(m);
+                    scales.push(s);
+                    valid.push(true);
+                } else {
+                    mantissas.push(0);
+                    scales.push(0);
+                    valid.push(false);
+                }
             }
             (Self::Bool { values, valid }, ScalarValue::Bool(v)) => {
                 values.push(v);
@@ -413,6 +467,17 @@ impl ColumnVector {
                     ScalarValue::Null
                 }
             }
+            Self::Decimal {
+                mantissas,
+                scales,
+                valid,
+            } => {
+                if valid[row] {
+                    ScalarValue::Decimal(mantissas[row], scales[row])
+                } else {
+                    ScalarValue::Null
+                }
+            }
             Self::Bool { values, valid } => {
                 if valid[row] {
                     ScalarValue::Bool(values[row])
@@ -490,6 +555,15 @@ impl ColumnVector {
             },
             Self::Float64 { values, valid } => Self::Float64 {
                 values: sel.iter().map(|&i| values[i as usize]).collect(),
+                valid: sel.iter().map(|&i| valid[i as usize]).collect(),
+            },
+            Self::Decimal {
+                mantissas,
+                scales,
+                valid,
+            } => Self::Decimal {
+                mantissas: sel.iter().map(|&i| mantissas[i as usize]).collect(),
+                scales: sel.iter().map(|&i| scales[i as usize]).collect(),
                 valid: sel.iter().map(|&i| valid[i as usize]).collect(),
             },
             Self::Bool { values, valid } => Self::Bool {
@@ -1858,8 +1932,20 @@ enum AggState {
         has_val: bool,
         distinct: Option<FxHashSet<SqlKey>>,
     },
+    SumDecimal {
+        mantissa: i128,
+        scale: u8,
+        has_val: bool,
+        distinct: Option<FxHashSet<SqlKey>>,
+    },
     Avg {
         sum: f64,
+        count: u64,
+        distinct: Option<FxHashSet<SqlKey>>,
+    },
+    AvgDecimal {
+        mantissa: i128,
+        scale: u8,
         count: u64,
         distinct: Option<FxHashSet<SqlKey>>,
     },
@@ -1885,7 +1971,14 @@ impl AggState {
                 distinct: distinct_set,
             },
             AggregateFunction::Sum => {
-                if call.output_type.is_float() {
+                if call.output_type.is_decimal() {
+                    Self::SumDecimal {
+                        mantissa: 0,
+                        scale: 0,
+                        has_val: false,
+                        distinct: distinct_set,
+                    }
+                } else if call.output_type.is_float() {
                     Self::SumFloat {
                         sum: 0.0,
                         has_val: false,
@@ -1899,11 +1992,22 @@ impl AggState {
                     }
                 }
             }
-            AggregateFunction::Avg => Self::Avg {
-                sum: 0.0,
-                count: 0,
-                distinct: distinct_set,
-            },
+            AggregateFunction::Avg => {
+                if call.output_type.is_decimal() {
+                    Self::AvgDecimal {
+                        mantissa: 0,
+                        scale: 0,
+                        count: 0,
+                        distinct: distinct_set,
+                    }
+                } else {
+                    Self::Avg {
+                        sum: 0.0,
+                        count: 0,
+                        distinct: distinct_set,
+                    }
+                }
+            }
             AggregateFunction::Min => Self::Min(None),
             AggregateFunction::Max => Self::Max(None),
             AggregateFunction::StringAgg => Self::StringAgg {
@@ -1981,6 +2085,37 @@ impl AggState {
                     *has_val = true;
                 }
             }
+            Self::SumDecimal {
+                mantissa,
+                scale,
+                has_val,
+                distinct,
+            } => {
+                let val = args.first().unwrap_or(&ScalarValue::Null);
+                if !val.is_null() {
+                    if let Some(set) = distinct
+                        && !set.insert(val.to_key())
+                    {
+                        return Ok(());
+                    }
+                    let (m, s) = val.as_decimal().ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::TypeError,
+                            "agg::sum",
+                            "SUM requires numeric input"
+                        )
+                    })?;
+                    if !*has_val {
+                        *mantissa = m;
+                        *scale = s;
+                        *has_val = true;
+                    } else {
+                        let (nm, ns) = crate::types::decimal_add(*mantissa, *scale, m, s)?;
+                        *mantissa = nm;
+                        *scale = ns;
+                    }
+                }
+            }
             Self::Avg {
                 sum,
                 count,
@@ -2001,6 +2136,37 @@ impl AggState {
                         )
                     })?;
                     *sum += n;
+                    *count += 1;
+                }
+            }
+            Self::AvgDecimal {
+                mantissa,
+                scale,
+                count,
+                distinct,
+            } => {
+                let val = args.first().unwrap_or(&ScalarValue::Null);
+                if !val.is_null() {
+                    if let Some(set) = distinct
+                        && !set.insert(val.to_key())
+                    {
+                        return Ok(());
+                    }
+                    let (m, s) = val.as_decimal().ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::TypeError,
+                            "agg::avg",
+                            "AVG requires numeric input"
+                        )
+                    })?;
+                    if *count == 0 {
+                        *mantissa = m;
+                        *scale = s;
+                    } else {
+                        let (nm, ns) = crate::types::decimal_add(*mantissa, *scale, m, s)?;
+                        *mantissa = nm;
+                        *scale = ns;
+                    }
                     *count += 1;
                 }
             }
@@ -2061,9 +2227,35 @@ impl AggState {
                     ScalarValue::Null
                 }
             }
+            Self::SumDecimal {
+                mantissa,
+                scale,
+                has_val,
+                ..
+            } => {
+                if has_val {
+                    ScalarValue::Decimal(mantissa, scale)
+                } else {
+                    ScalarValue::Null
+                }
+            }
             Self::Avg { sum, count, .. } => {
                 if count > 0 {
                     ScalarValue::Float64(sum / count as f64)
+                } else {
+                    ScalarValue::Null
+                }
+            }
+            Self::AvgDecimal {
+                mantissa,
+                scale,
+                count,
+                ..
+            } => {
+                if count > 0 {
+                    crate::types::decimal_div(mantissa, scale, count as i128, 0)
+                        .map(|(m, s)| ScalarValue::Decimal(m, s))
+                        .unwrap_or(ScalarValue::Null)
                 } else {
                     ScalarValue::Null
                 }
@@ -2473,7 +2665,10 @@ fn try_vectorized_global_agg(
                         None => {
                             for i in 0..batch.num_rows {
                                 if valid[i] {
-                                    local = local.wrapping_add(values[i]);
+                                    let Some(next) = local.checked_add(values[i]) else {
+                                        return false;
+                                    };
+                                    local = next;
                                     any = true;
                                 }
                             }
@@ -2482,13 +2677,19 @@ fn try_vectorized_global_agg(
                             for &idx in sel {
                                 let i = idx as usize;
                                 if valid[i] {
-                                    local = local.wrapping_add(values[i]);
+                                    let Some(next) = local.checked_add(values[i]) else {
+                                        return false;
+                                    };
+                                    local = next;
                                     any = true;
                                 }
                             }
                         }
                     }
-                    *sum += local;
+                    let Some(total) = sum.checked_add(local) else {
+                        return false;
+                    };
+                    *sum = total;
                     *has_val |= any;
                     true
                 }
@@ -2603,6 +2804,7 @@ fn try_vectorized_global_agg(
                 | ColumnVector::Int64 { valid, .. }
                 | ColumnVector::Float32 { valid, .. }
                 | ColumnVector::Float64 { valid, .. }
+                | ColumnVector::Decimal { valid, .. }
                 | ColumnVector::Bool { valid, .. }
                 | ColumnVector::Text { valid, .. }
                 | ColumnVector::Bytes { valid, .. }
@@ -3070,8 +3272,15 @@ pub fn eval_scalar_expr(
             eval_binary(*op, lv, rv)
         }
         BoundExpr::FuncCall { name, args, .. } => {
-            // Special lazy handling for COALESCE
-            if name == "COALESCE" {
+            // Special lazy handling for COALESCE and MySQL IFNULL(a, b)
+            if name == "COALESCE" || name == "IFNULL" {
+                if name == "IFNULL" && args.len() != 2 {
+                    return Err(dql_err!(
+                        ErrorCode::ExecutionError,
+                        "fn::ifnull",
+                        "IFNULL requires exactly 2 arguments"
+                    ));
+                }
                 for arg in args {
                     let v = eval_scalar_expr(arg, batch, row, source, batch_size)?;
                     if !v.is_null() {
@@ -3388,32 +3597,79 @@ enum BinArith {
     Mod,
 }
 
+fn int_width_rank(v: &ScalarValue) -> Option<u8> {
+    match v {
+        ScalarValue::Int8(_) => Some(1),
+        ScalarValue::Int16(_) => Some(2),
+        ScalarValue::Int32(_) => Some(3),
+        ScalarValue::Int64(_) => Some(4),
+        _ => None,
+    }
+}
+
+fn wrap_int_with_rank(res: i64, rank: u8, op_name: &'static str) -> DqlResult<ScalarValue> {
+    match rank {
+        1 => i8::try_from(res).map(ScalarValue::Int8).map_err(|_| {
+            dql_err!(
+                ErrorCode::NumericOverflow,
+                op_name,
+                "smallint/tinyint (int8) out of range"
+            )
+        }),
+        2 => i16::try_from(res).map(ScalarValue::Int16).map_err(|_| {
+            dql_err!(
+                ErrorCode::NumericOverflow,
+                op_name,
+                "smallint (int16) out of range"
+            )
+        }),
+        3 => i32::try_from(res).map(ScalarValue::Int32).map_err(|_| {
+            dql_err!(
+                ErrorCode::NumericOverflow,
+                op_name,
+                "integer (int32) out of range"
+            )
+        }),
+        _ => Ok(ScalarValue::Int64(res)),
+    }
+}
+
 fn numeric_binop(left: ScalarValue, right: ScalarValue, op: BinArith) -> DqlResult<ScalarValue> {
-    if left.as_i64().is_some() && right.as_i64().is_some() {
+    if let (Some(lr), Some(rr)) = (int_width_rank(&left), int_width_rank(&right)) {
+        let rank = lr.max(rr);
         let a = left.as_i64().unwrap();
         let b = right.as_i64().unwrap();
-        let res = match op {
-            BinArith::Add => a.checked_add(b).ok_or_else(|| {
-                dql_err!(
-                    ErrorCode::NumericOverflow,
-                    "executor::add",
-                    "integer overflow"
-                )
-            })?,
-            BinArith::Sub => a.checked_sub(b).ok_or_else(|| {
-                dql_err!(
-                    ErrorCode::NumericOverflow,
-                    "executor::sub",
-                    "integer overflow"
-                )
-            })?,
-            BinArith::Mul => a.checked_mul(b).ok_or_else(|| {
-                dql_err!(
-                    ErrorCode::NumericOverflow,
-                    "executor::mul",
-                    "integer overflow"
-                )
-            })?,
+        let (res, op_name) = match op {
+            BinArith::Add => (
+                a.checked_add(b).ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "executor::add",
+                        "integer overflow"
+                    )
+                })?,
+                "executor::add",
+            ),
+            BinArith::Sub => (
+                a.checked_sub(b).ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "executor::sub",
+                        "integer overflow"
+                    )
+                })?,
+                "executor::sub",
+            ),
+            BinArith::Mul => (
+                a.checked_mul(b).ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "executor::mul",
+                        "integer overflow"
+                    )
+                })?,
+                "executor::mul",
+            ),
             BinArith::Div => {
                 if b == 0 {
                     return Err(dql_err!(
@@ -3422,13 +3678,16 @@ fn numeric_binop(left: ScalarValue, right: ScalarValue, op: BinArith) -> DqlResu
                         "division by zero"
                     ));
                 }
-                a.checked_div(b).ok_or_else(|| {
-                    dql_err!(
-                        ErrorCode::NumericOverflow,
-                        "executor::div",
-                        "integer overflow"
-                    )
-                })?
+                (
+                    a.checked_div(b).ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::NumericOverflow,
+                            "executor::div",
+                            "integer overflow"
+                        )
+                    })?,
+                    "executor::div",
+                )
             }
             BinArith::Mod => {
                 if b == 0 {
@@ -3438,16 +3697,42 @@ fn numeric_binop(left: ScalarValue, right: ScalarValue, op: BinArith) -> DqlResu
                         "modulo by zero"
                     ));
                 }
-                a.checked_rem(b).ok_or_else(|| {
-                    dql_err!(
-                        ErrorCode::NumericOverflow,
-                        "executor::mod",
-                        "integer overflow"
-                    )
-                })?
+                (
+                    a.checked_rem(b).ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::NumericOverflow,
+                            "executor::mod",
+                            "integer overflow"
+                        )
+                    })?,
+                    "executor::mod",
+                )
             }
         };
-        return Ok(ScalarValue::Int64(res));
+        return wrap_int_with_rank(res, rank, op_name);
+    }
+
+    let any_float = matches!(
+        (&left, &right),
+        (ScalarValue::Float32(_) | ScalarValue::Float64(_), _)
+            | (_, ScalarValue::Float32(_) | ScalarValue::Float64(_))
+    );
+    let any_decimal = matches!(
+        (&left, &right),
+        (ScalarValue::Decimal(_, _), _) | (_, ScalarValue::Decimal(_, _))
+    );
+    if any_decimal
+        && !any_float
+        && let (Some((m1, s1)), Some((m2, s2))) = (left.as_decimal(), right.as_decimal())
+    {
+        let (m, s) = match op {
+            BinArith::Add => crate::types::decimal_add(m1, s1, m2, s2)?,
+            BinArith::Sub => crate::types::decimal_sub(m1, s1, m2, s2)?,
+            BinArith::Mul => crate::types::decimal_mul(m1, s1, m2, s2)?,
+            BinArith::Div => crate::types::decimal_div(m1, s1, m2, s2)?,
+            BinArith::Mod => crate::types::decimal_rem(m1, s1, m2, s2)?,
+        };
+        return Ok(ScalarValue::Decimal(m, s));
     }
 
     if let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) {
@@ -3520,6 +3805,16 @@ fn negate(value: ScalarValue) -> DqlResult<ScalarValue> {
         }),
         ScalarValue::Float32(v) => Ok(ScalarValue::Float32(-v)),
         ScalarValue::Float64(v) => Ok(ScalarValue::Float64(-v)),
+        ScalarValue::Decimal(m, s) => m
+            .checked_neg()
+            .map(|nm| ScalarValue::Decimal(nm, s))
+            .ok_or_else(|| {
+                dql_err!(
+                    ErrorCode::NumericOverflow,
+                    "executor::negate",
+                    "numeric overflow"
+                )
+            }),
         ScalarValue::Null => Ok(ScalarValue::Null),
         _ => Err(dql_err!(
             ErrorCode::TypeError,
@@ -3758,12 +4053,26 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
             };
             match v {
                 ScalarValue::Null => Ok(ScalarValue::Null),
-                ScalarValue::Int8(x) => Ok(ScalarValue::Int8(x.abs())),
-                ScalarValue::Int16(x) => Ok(ScalarValue::Int16(x.abs())),
-                ScalarValue::Int32(x) => Ok(ScalarValue::Int32(x.abs())),
-                ScalarValue::Int64(x) => Ok(ScalarValue::Int64(x.abs())),
+                ScalarValue::Int8(x) => x.checked_abs().map(ScalarValue::Int8).ok_or_else(|| {
+                    dql_err!(ErrorCode::NumericOverflow, "fn::abs", "int8 overflow")
+                }),
+                ScalarValue::Int16(x) => x.checked_abs().map(ScalarValue::Int16).ok_or_else(|| {
+                    dql_err!(ErrorCode::NumericOverflow, "fn::abs", "int16 overflow")
+                }),
+                ScalarValue::Int32(x) => x.checked_abs().map(ScalarValue::Int32).ok_or_else(|| {
+                    dql_err!(ErrorCode::NumericOverflow, "fn::abs", "int32 overflow")
+                }),
+                ScalarValue::Int64(x) => x.checked_abs().map(ScalarValue::Int64).ok_or_else(|| {
+                    dql_err!(ErrorCode::NumericOverflow, "fn::abs", "int64 overflow")
+                }),
                 ScalarValue::Float32(x) => Ok(ScalarValue::Float32(x.abs())),
                 ScalarValue::Float64(x) => Ok(ScalarValue::Float64(x.abs())),
+                ScalarValue::Decimal(m, s) => m
+                    .checked_abs()
+                    .map(|a| ScalarValue::Decimal(a, *s))
+                    .ok_or_else(|| {
+                        dql_err!(ErrorCode::NumericOverflow, "fn::abs", "numeric overflow")
+                    }),
                 _ => Err(dql_err!(
                     ErrorCode::TypeError,
                     "fn::abs",
@@ -3782,10 +4091,39 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
             if v.is_null() {
                 return Ok(ScalarValue::Null);
             }
+            let digits = args.get(1).and_then(|d| d.as_i64()).unwrap_or(0);
+            if let ScalarValue::Decimal(m, s) = v {
+                if digits >= 0 {
+                    let target_scale =
+                        (digits as u64).min(crate::types::MAX_DECIMAL_SCALE as u64) as u8;
+                    let nm = crate::types::decimal_rescale(*m, *s, target_scale)?;
+                    return Ok(ScalarValue::Decimal(nm, target_scale));
+                } else {
+                    let int_val = crate::types::decimal_rescale(*m, *s, 0)?;
+                    let k = (-digits).min(crate::types::MAX_DECIMAL_PRECISION as i64) as u8;
+                    let Some(factor) = crate::types::pow10_u128(k) else {
+                        return Ok(ScalarValue::Decimal(0, 0));
+                    };
+                    let neg = int_val < 0;
+                    let abs_u = int_val.unsigned_abs();
+                    let mut q = abs_u / factor;
+                    if (abs_u % factor).saturating_mul(2) >= factor {
+                        q = q.saturating_add(1);
+                    }
+                    let rounded_u = q.checked_mul(factor).ok_or_else(|| {
+                        dql_err!(ErrorCode::NumericOverflow, "fn::round", "numeric overflow")
+                    })?;
+                    let signed = i128::try_from(rounded_u)
+                        .map(|u| if neg { -u } else { u })
+                        .map_err(|_| {
+                            dql_err!(ErrorCode::NumericOverflow, "fn::round", "numeric overflow")
+                        })?;
+                    return Ok(ScalarValue::Decimal(signed, 0));
+                }
+            }
             let f = v
                 .as_f64()
                 .ok_or_else(|| dql_err!(ErrorCode::TypeError, "fn::round", "numeric expected"))?;
-            let digits = args.get(1).and_then(|d| d.as_i64()).unwrap_or(0);
             let factor = 10_f64.powi(digits as i32);
             Ok(ScalarValue::Float64((f * factor).round() / factor))
         }
@@ -3799,6 +4137,13 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
             };
             if v.is_null() {
                 return Ok(ScalarValue::Null);
+            }
+            if let ScalarValue::Decimal(m, s) = v {
+                if *s == 0 {
+                    return Ok(ScalarValue::Decimal(*m, 0));
+                }
+                let f = crate::types::pow10_i128(*s).unwrap_or(1);
+                return Ok(ScalarValue::Decimal(m.div_euclid(f), 0));
             }
             Ok(ScalarValue::Float64(
                 v.as_f64()
@@ -3816,6 +4161,22 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
             };
             if v.is_null() {
                 return Ok(ScalarValue::Null);
+            }
+            if let ScalarValue::Decimal(m, s) = v {
+                if *s == 0 {
+                    return Ok(ScalarValue::Decimal(*m, 0));
+                }
+                let f = crate::types::pow10_i128(*s).unwrap_or(1);
+                let q = m.div_euclid(f);
+                let r = m.rem_euclid(f);
+                let res = if r > 0 {
+                    q.checked_add(1).ok_or_else(|| {
+                        dql_err!(ErrorCode::NumericOverflow, "fn::ceil", "numeric overflow")
+                    })?
+                } else {
+                    q
+                };
+                return Ok(ScalarValue::Decimal(res, 0));
             }
             Ok(ScalarValue::Float64(
                 v.as_f64()

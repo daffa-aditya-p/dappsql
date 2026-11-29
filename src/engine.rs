@@ -52,6 +52,13 @@ pub enum QueryResult {
     Explain(String),
 }
 
+/// Prepared statement metadata returned by [`Session::describe_statement`].
+#[derive(Debug, Clone)]
+pub struct StatementDescription {
+    pub param_types: Vec<Option<DataType>>,
+    pub output_columns: Option<Vec<OutputColumn>>,
+}
+
 impl QueryResult {
     pub fn into_rows(self) -> DqlResult<Vec<Row>> {
         match self {
@@ -278,6 +285,7 @@ fn scalar_to_json(v: &ScalarValue) -> String {
                 "null".to_string()
             }
         }
+        ScalarValue::Decimal(m, s) => crate::types::format_decimal(*m, *s),
         ScalarValue::Vector(vals) => {
             let mut s = String::from("[");
             for (i, x) in vals.iter().enumerate() {
@@ -618,6 +626,16 @@ impl Database {
         self.inner.bump_catalog_version();
         self.inner.persist_catalog()?;
         Ok(true)
+    }
+
+    /// Returns the basename of the persistent data directory, if opened from disk.
+    pub fn data_dir_name(&self) -> Option<String> {
+        self.inner
+            .data_dir
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
     }
 
     /// Convenience one-shot SQL execution (auto-commits each statement or runs multi-statement script).
@@ -962,35 +980,72 @@ impl Session {
 
     /// Inspect output columns of a single SQL statement without executing it (for PG Extended Query `Describe`).
     pub fn describe_query(&self, sql: &str) -> DqlResult<Option<Vec<OutputColumn>>> {
+        Ok(self.describe_statement(sql, &[])?.output_columns)
+    }
+
+    /// Inspect both inferred `$1..$N` parameter types (merged with any client-supplied PG OIDs)
+    /// and output column descriptors for PostgreSQL Extended Query Protocol (`Parse` / `Describe` / `Bind`).
+    pub fn describe_statement(
+        &self,
+        sql: &str,
+        client_oids: &[u32],
+    ) -> DqlResult<StatementDescription> {
         let statements = parse_sql(sql)?;
         let Some(stmt) = statements.first() else {
-            return Ok(None);
+            return Ok(StatementDescription {
+                param_types: Vec::new(),
+                output_columns: None,
+            });
         };
-        match stmt {
-            Statement::Select(select) => {
-                let catalog = self.db.inner.read_catalog()?;
-                let mut planner = QueryPlanner::new(&catalog);
-                // If query has `$1` parameters, bind dummy Nulls just to infer output column schema!
-                let dummy = vec![ScalarValue::Null; 32];
-                let mut planner_with_params = QueryPlanner::with_params(&catalog, &dummy);
-                let plan = planner
-                    .plan_select(select)
-                    .or_else(|_| planner_with_params.plan_select(select))?;
-                Ok(Some(plan.schema().to_vec()))
+        let catalog = self.db.inner.read_catalog()?;
+        let mut param_types = crate::planner::infer_param_types(stmt, &catalog);
+        if client_oids.len() > param_types.len() {
+            param_types.resize(client_oids.len(), None);
+        }
+        for (i, &oid) in client_oids.iter().enumerate() {
+            if oid != 0
+                && let Some(dt) = DataType::from_pg_oid(oid)
+            {
+                param_types[i] = Some(dt);
             }
-            Statement::Explain(_) => Ok(Some(vec![OutputColumn {
+        }
+        let dummy_len = param_types.len().max(32);
+        let mut dummy_params = Vec::with_capacity(dummy_len);
+        for i in 0..dummy_len {
+            let val = match param_types.get(i).and_then(|t| t.as_ref()) {
+                Some(dt) => dummy_scalar_for_type(dt),
+                None => ScalarValue::Null,
+            };
+            dummy_params.push(val);
+        }
+        let output_columns = match stmt {
+            Statement::Select(select) => {
+                let mut planner = QueryPlanner::with_params(&catalog, &dummy_params);
+                let plan = planner.plan_select(select)?;
+                Some(plan.schema().to_vec())
+            }
+            Statement::Insert(ins) if !ins.returning.is_empty() => {
+                describe_returning(&catalog, &ins.table, &ins.returning, &dummy_params)?
+            }
+            Statement::Update(upd) if !upd.returning.is_empty() => {
+                describe_returning(&catalog, &upd.table, &upd.returning, &dummy_params)?
+            }
+            Statement::Delete(del) if !del.returning.is_empty() => {
+                describe_returning(&catalog, &del.table, &del.returning, &dummy_params)?
+            }
+            Statement::Explain(_) => Some(vec![OutputColumn {
                 table_alias: None,
                 name: "QUERY PLAN".to_string(),
                 data_type: DataType::Text,
                 nullable: false,
-            }])),
-            Statement::ShowParam(p) => Ok(Some(vec![OutputColumn {
+            }]),
+            Statement::ShowParam(p) => Some(vec![OutputColumn {
                 table_alias: None,
                 name: p.clone(),
                 data_type: DataType::Text,
                 nullable: false,
-            }])),
-            Statement::ShowUsers => Ok(Some(vec![
+            }]),
+            Statement::ShowUsers => Some(vec![
                 OutputColumn {
                     table_alias: None,
                     name: "username".to_string(),
@@ -1015,9 +1070,13 @@ impl Session {
                     data_type: DataType::Bool,
                     nullable: false,
                 },
-            ])),
-            _ => Ok(None),
-        }
+            ]),
+            _ => None,
+        };
+        Ok(StatementDescription {
+            param_types,
+            output_columns,
+        })
     }
 
     fn execute_statement(
@@ -1791,7 +1850,7 @@ impl EngineInner {
             for win in pairs.windows(2) {
                 if !win[0].0.has_null() && win[0].0 == win[1].0 {
                     return Err(dql_err!(
-                        ErrorCode::ConstraintViolation,
+                        ErrorCode::UniqueViolation,
                         "index::build",
                         "duplicate key violation while building unique index '{}'",
                         idx_schema.name
@@ -2866,9 +2925,63 @@ impl EngineInner {
         };
 
         let mut inserted_count = 0u64;
+        let mut net_row_delta: i64 = 0;
         let mut returning_rows: Vec<Row> = Vec::new();
         let rec_schema = RecordSchema::new(table.columns.clone());
         let mut encode_buf = Vec::with_capacity(128);
+
+        let has_referencing_fks = if matches!(
+            stmt.on_conflict,
+            Some(OnConflictAction::Replace | OnConflictAction::DoUpdate(_))
+        ) {
+            !self
+                .read_catalog()?
+                .referencing_foreign_keys(table.table_id)
+                .is_empty()
+        } else {
+            false
+        };
+
+        // Pre-bind `ON CONFLICT ... DO UPDATE SET` / `ON DUPLICATE KEY UPDATE` assignments once.
+        let (upsert_schema, bound_upsert_assigns): (Vec<OutputColumn>, Vec<(usize, TypedExpr)>) =
+            if let Some(OnConflictAction::DoUpdate(assignments)) = &stmt.on_conflict {
+                let mut schema = Vec::with_capacity(table.columns.len() * 2);
+                for c in &table.columns {
+                    schema.push(OutputColumn {
+                        table_alias: Some(table.name.clone()),
+                        name: c.name.clone(),
+                        data_type: c.data_type.clone(),
+                        nullable: c.nullable,
+                    });
+                }
+                for c in &table.columns {
+                    schema.push(OutputColumn {
+                        table_alias: Some("excluded".to_string()),
+                        name: c.name.clone(),
+                        data_type: c.data_type.clone(),
+                        nullable: c.nullable,
+                    });
+                }
+                let cat = self.read_catalog()?;
+                let mut planner = QueryPlanner::with_params(&cat, params);
+                let mut bound = Vec::with_capacity(assignments.len());
+                for a in assignments {
+                    let col_idx = table.column_index(&a.column).ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::NotFound,
+                            "engine::insert",
+                            "unknown column '{}' in ON CONFLICT DO UPDATE",
+                            a.column
+                        )
+                    })?;
+                    let qualified = qualify_unqualified_refs(&a.value, &table.name);
+                    let expr = planner.bind_expr(&qualified, &schema)?;
+                    bound.push((col_idx, expr));
+                }
+                (schema, bound)
+            } else {
+                (Vec::new(), Vec::new())
+            };
 
         for raw in raw_rows {
             if raw.len() != col_mapping.len() {
@@ -2897,37 +3010,156 @@ impl EngineInner {
                 }
             }
 
-            match self.validate_row_constraints(&table, &table_indexes, &full_row, txn) {
-                Ok(()) => {}
-                Err(err)
-                    if err.error_code == ErrorCode::ConstraintViolation
-                        && matches!(stmt.on_conflict, Some(OnConflictAction::DoNothing)) =>
-                {
-                    continue;
+            match &stmt.on_conflict {
+                None | Some(OnConflictAction::DoNothing) => {
+                    match self.validate_row_constraints(&table, &table_indexes, &full_row, txn) {
+                        Ok(()) => {}
+                        Err(err)
+                            if err.error_code == ErrorCode::UniqueViolation
+                                && matches!(
+                                    stmt.on_conflict,
+                                    Some(OnConflictAction::DoNothing)
+                                ) =>
+                        {
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    let version = RecordVersion::new(txn.txn_id, txn.cmd_id, full_row.clone());
+                    rec_schema.encode_into(&version, &mut encode_buf)?;
+                    let tuple_id = self.insert_encoded_tuple(table.table_id, &encode_buf, txn)?;
+                    self.insert_into_table_indexes(&table, &table_indexes, &full_row, tuple_id)?;
+                    txn.undo_log.push(TxnUndoAction::UndoInsert {
+                        table_id: table.table_id,
+                        tuple_id,
+                    });
+                    inserted_count += 1;
+                    net_row_delta += 1;
+                    if !stmt.returning.is_empty() {
+                        returning_rows.push(full_row);
+                    }
                 }
-                Err(err) => return Err(err),
-            }
-
-            let version = RecordVersion::new(txn.txn_id, txn.cmd_id, full_row.clone());
-            rec_schema.encode_into(&version, &mut encode_buf)?;
-
-            let tuple_id = self.insert_encoded_tuple(table.table_id, &encode_buf, txn)?;
-            self.insert_into_table_indexes(&table, &table_indexes, &full_row, tuple_id)?;
-
-            txn.undo_log.push(TxnUndoAction::UndoInsert {
-                table_id: table.table_id,
-                tuple_id,
-            });
-            inserted_count += 1;
-
-            if !stmt.returning.is_empty() {
-                returning_rows.push(full_row);
+                Some(OnConflictAction::Replace) => {
+                    let conflicts = self.find_conflicting_unique_tuples(
+                        &table,
+                        &table_indexes,
+                        &rec_schema,
+                        &full_row,
+                        txn,
+                    )?;
+                    let mut deleted_rows = Vec::with_capacity(conflicts.len());
+                    for (old_tid, old_row) in conflicts {
+                        self.write_tx_mgr()?.lock_tuple(txn, old_tid)?;
+                        self.mark_tuple_deleted(table.table_id, old_tid, txn)?;
+                        deleted_rows.push(old_row);
+                    }
+                    let mut check_txn = txn.clone();
+                    if !deleted_rows.is_empty() {
+                        check_txn.cmd_id = txn.cmd_id + 1;
+                    }
+                    self.validate_row_constraints(&table, &table_indexes, &full_row, &check_txn)?;
+                    let version = RecordVersion::new(txn.txn_id, txn.cmd_id, full_row.clone());
+                    rec_schema.encode_into(&version, &mut encode_buf)?;
+                    let tuple_id = self.insert_encoded_tuple(table.table_id, &encode_buf, txn)?;
+                    self.insert_into_table_indexes(&table, &table_indexes, &full_row, tuple_id)?;
+                    txn.undo_log.push(TxnUndoAction::UndoInsert {
+                        table_id: table.table_id,
+                        tuple_id,
+                    });
+                    if has_referencing_fks && !deleted_rows.is_empty() {
+                        self.enforce_parent_fk_delete(&table, &deleted_rows, txn, 0)?;
+                    }
+                    inserted_count += 1;
+                    net_row_delta += 1 - deleted_rows.len() as i64;
+                    if !stmt.returning.is_empty() {
+                        returning_rows.push(full_row);
+                    }
+                }
+                Some(OnConflictAction::DoUpdate(_)) => {
+                    let conflicts = self.find_conflicting_unique_tuples(
+                        &table,
+                        &table_indexes,
+                        &rec_schema,
+                        &full_row,
+                        txn,
+                    )?;
+                    if let Some((old_tid, old_row)) = conflicts.into_iter().next() {
+                        let mut combined_row = Vec::with_capacity(table.columns.len() * 2);
+                        combined_row.extend_from_slice(&old_row);
+                        combined_row.extend_from_slice(&full_row);
+                        let batch = DataBatch::from_rows(&upsert_schema, &[combined_row]);
+                        let mut updated_row = old_row.clone();
+                        for (col_idx, expr) in &bound_upsert_assigns {
+                            let val = eval_scalar_expr(&expr.expr, &batch, 0, &data_source, 1)?;
+                            updated_row[*col_idx] =
+                                val.cast_to(&table.columns[*col_idx].data_type)?;
+                        }
+                        self.write_tx_mgr()?.lock_tuple(txn, old_tid)?;
+                        self.mark_tuple_deleted(table.table_id, old_tid, txn)?;
+                        let mut check_txn = txn.clone();
+                        check_txn.cmd_id = txn.cmd_id + 1;
+                        self.validate_row_constraints(
+                            &table,
+                            &table_indexes,
+                            &updated_row,
+                            &check_txn,
+                        )?;
+                        let version =
+                            RecordVersion::new(txn.txn_id, txn.cmd_id, updated_row.clone());
+                        rec_schema.encode_into(&version, &mut encode_buf)?;
+                        let new_tid =
+                            self.insert_encoded_tuple(table.table_id, &encode_buf, txn)?;
+                        self.insert_into_table_indexes(
+                            &table,
+                            &table_indexes,
+                            &updated_row,
+                            new_tid,
+                        )?;
+                        txn.undo_log.push(TxnUndoAction::UndoInsert {
+                            table_id: table.table_id,
+                            tuple_id: new_tid,
+                        });
+                        if has_referencing_fks {
+                            self.enforce_parent_fk_update(
+                                &table,
+                                &[(old_row, updated_row.clone())],
+                                txn,
+                                0,
+                            )?;
+                        }
+                        inserted_count += 1;
+                        if !stmt.returning.is_empty() {
+                            returning_rows.push(updated_row);
+                        }
+                    } else {
+                        self.validate_row_constraints(&table, &table_indexes, &full_row, txn)?;
+                        let version = RecordVersion::new(txn.txn_id, txn.cmd_id, full_row.clone());
+                        rec_schema.encode_into(&version, &mut encode_buf)?;
+                        let tuple_id =
+                            self.insert_encoded_tuple(table.table_id, &encode_buf, txn)?;
+                        self.insert_into_table_indexes(
+                            &table,
+                            &table_indexes,
+                            &full_row,
+                            tuple_id,
+                        )?;
+                        txn.undo_log.push(TxnUndoAction::UndoInsert {
+                            table_id: table.table_id,
+                            tuple_id,
+                        });
+                        inserted_count += 1;
+                        net_row_delta += 1;
+                        if !stmt.returning.is_empty() {
+                            returning_rows.push(full_row);
+                        }
+                    }
+                }
             }
         }
 
-        if inserted_count > 0 {
+        if net_row_delta != 0 {
             self.write_catalog()?
-                .adjust_row_count(table.table_id, inserted_count as i64);
+                .adjust_row_count(table.table_id, net_row_delta);
         }
 
         if !stmt.returning.is_empty() {
@@ -2938,6 +3170,63 @@ impl EngineInner {
             command_tag: "INSERT".to_string(),
             rows_affected: inserted_count,
         })
+    }
+
+    fn find_conflicting_unique_tuples(
+        &self,
+        table: &TableSchema,
+        table_indexes: &[crate::catalog::IndexSchema],
+        rec_schema: &RecordSchema,
+        row: &Row,
+        txn: &ActiveTransaction,
+    ) -> DqlResult<Vec<(TupleId, Row)>> {
+        let mut seen = FxHashSet::default();
+        let mut conflicts = Vec::new();
+        let mut lazy_snap: Option<Snapshot> = None;
+
+        for idx in table_indexes {
+            if !idx.is_unique {
+                continue;
+            }
+            let key = extract_index_key(table, &idx.column_ids, row);
+            if !idx.is_primary && key.has_null() {
+                continue;
+            }
+            let existing_tids: Vec<TupleId> = match self.get_index(&idx.name) {
+                Some(tree) => tree.read_with(|t| t.lookup_slice(&key).unwrap_or(&[]).to_vec())?,
+                None => continue,
+            };
+            if existing_tids.is_empty() {
+                continue;
+            }
+            let tx_mgr = self.read_tx_mgr()?;
+            let check_snap = lazy_snap.get_or_insert_with(|| {
+                let mut s = tx_mgr.take_snapshot(txn.txn_id, txn.cmd_id + 1);
+                s.current_txn = txn.txn_id;
+                s
+            });
+            for tid in existing_tids {
+                if !seen.insert(tid) {
+                    continue;
+                }
+                let decoded = self
+                    .buffer_pool
+                    .with_page(tid.page_id, |p| {
+                        if let Some(raw) = p.read_record_slice(tid.slot_id)? {
+                            let hdr = RecordSchema::decode_header(raw)?;
+                            if tx_mgr.is_visible(hdr, check_snap) {
+                                return Ok(Some(rec_schema.decode(raw)?.values));
+                            }
+                        }
+                        Ok(None)
+                    })?
+                    .flatten();
+                if let Some(existing_row) = decoded {
+                    conflicts.push((tid, existing_row));
+                }
+            }
+        }
+        Ok(conflicts)
     }
 
     fn exec_update(
@@ -3568,7 +3857,7 @@ impl EngineInner {
         for (i, col) in table.columns.iter().enumerate() {
             if !col.nullable && row[i].is_null() {
                 return Err(dql_err!(
-                    ErrorCode::ConstraintViolation,
+                    ErrorCode::NotNullViolation,
                     "constraint::not_null",
                     "NULL value in column '{}' violates NOT NULL constraint",
                     col.name
@@ -3584,7 +3873,7 @@ impl EngineInner {
                 let res = eval_scalar_expr(&bound.expr, &batch, 0, &EmptyDataSource, 1)?;
                 if matches!(res, ScalarValue::Bool(false)) {
                     return Err(dql_err!(
-                        ErrorCode::ConstraintViolation,
+                        ErrorCode::CheckViolation,
                         "constraint::check",
                         "row violates CHECK constraint on column '{}'",
                         col.name
@@ -3603,7 +3892,7 @@ impl EngineInner {
             let res = eval_scalar_expr(&bound.expr, &batch, 0, &EmptyDataSource, 1)?;
             if matches!(res, ScalarValue::Bool(false)) {
                 return Err(dql_err!(
-                    ErrorCode::ConstraintViolation,
+                    ErrorCode::CheckViolation,
                     "constraint::check",
                     "row violates CHECK constraint on table '{}'",
                     table.name
@@ -3651,7 +3940,7 @@ impl EngineInner {
                     .unwrap_or(false);
                 if visible {
                     return Err(dql_err!(
-                        ErrorCode::ConstraintViolation,
+                        ErrorCode::UniqueViolation,
                         "constraint::unique",
                         "duplicate key value violates unique constraint '{}'",
                         idx.name
@@ -3743,7 +4032,7 @@ impl EngineInner {
                     }
                     if !found {
                         return Err(dql_err!(
-                            ErrorCode::ConstraintViolation,
+                            ErrorCode::ForeignKeyViolation,
                             "constraint::foreign_key",
                             "foreign key violation referencing table '{}'",
                             ref_table.name
@@ -3767,7 +4056,7 @@ impl EngineInner {
     ) -> DqlResult<()> {
         if depth > 16 {
             return Err(dql_err!(
-                ErrorCode::ConstraintViolation,
+                ErrorCode::ForeignKeyViolation,
                 "constraint::foreign_key",
                 "foreign key cascade depth limit exceeded on table '{}'",
                 parent_table.name
@@ -3831,7 +4120,7 @@ impl EngineInner {
                 match fk.on_delete {
                     ForeignKeyAction::NoAction | ForeignKeyAction::Restrict => {
                         return Err(dql_err!(
-                            ErrorCode::ConstraintViolation,
+                            ErrorCode::ForeignKeyViolation,
                             "constraint::foreign_key",
                             "update or delete on table '{}' violates foreign key constraint on table '{}'",
                             parent_table.name,
@@ -3925,7 +4214,7 @@ impl EngineInner {
     ) -> DqlResult<()> {
         if depth > 16 {
             return Err(dql_err!(
-                ErrorCode::ConstraintViolation,
+                ErrorCode::ForeignKeyViolation,
                 "constraint::foreign_key",
                 "foreign key cascade depth limit exceeded on table '{}'",
                 parent_table.name
@@ -4001,7 +4290,7 @@ impl EngineInner {
                 match fk.on_update {
                     ForeignKeyAction::NoAction | ForeignKeyAction::Restrict => {
                         return Err(dql_err!(
-                            ErrorCode::ConstraintViolation,
+                            ErrorCode::ForeignKeyViolation,
                             "constraint::foreign_key",
                             "update or delete on table '{}' violates foreign key constraint on table '{}'",
                             parent_table.name,
@@ -4920,5 +5209,161 @@ impl TableDataSource for EmptyDataSource {
         _: usize,
     ) -> DqlResult<Vec<DataBatch>> {
         Ok(Vec::new())
+    }
+}
+
+fn dummy_scalar_for_type(dt: &DataType) -> ScalarValue {
+    match dt {
+        DataType::Int8 => ScalarValue::Int8(0),
+        DataType::Int16 => ScalarValue::Int16(0),
+        DataType::Int32 => ScalarValue::Int32(0),
+        DataType::Int64 => ScalarValue::Int64(0),
+        DataType::Float32 => ScalarValue::Float32(0.0),
+        DataType::Float64 => ScalarValue::Float64(0.0),
+        DataType::Decimal(_, s) => ScalarValue::Decimal(0, *s),
+        DataType::Bool => ScalarValue::Bool(false),
+        DataType::Text => ScalarValue::Text(String::new()),
+        DataType::Bytes => ScalarValue::Bytes(Vec::new()),
+        DataType::Date => ScalarValue::Date(0),
+        DataType::Timestamp => ScalarValue::Timestamp(0),
+        DataType::Uuid => ScalarValue::Uuid([0u8; 16]),
+        DataType::Vector(d) => ScalarValue::Vector(vec![0.0; *d]),
+    }
+}
+
+fn describe_returning(
+    catalog: &Catalog,
+    table_name: &ObjectName,
+    items: &[SelectItem],
+    dummy_params: &[ScalarValue],
+) -> DqlResult<Option<Vec<OutputColumn>>> {
+    let (schema, name) = table_name.schema_and_name();
+    let Some(table) = catalog.lookup_table(&schema, &name) else {
+        return Ok(None);
+    };
+    let base_schema: Vec<OutputColumn> = table
+        .columns
+        .iter()
+        .map(|c| OutputColumn {
+            table_alias: Some(table.name.clone()),
+            name: c.name.clone(),
+            data_type: c.data_type.clone(),
+            nullable: c.nullable,
+        })
+        .collect();
+    let mut planner = QueryPlanner::with_params(catalog, dummy_params);
+    let mut out_cols = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                out_cols.extend(base_schema.iter().cloned());
+            }
+            SelectItem::Expr { expr, alias } => {
+                let bound = planner.bind_expr(expr, &base_schema)?;
+                let inferred_name = match expr {
+                    Expr::ColumnRef(cr) => cr
+                        .parts
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| format!("col_{}", idx + 1)),
+                    _ => format!("col_{}", idx + 1),
+                };
+                out_cols.push(OutputColumn {
+                    table_alias: None,
+                    name: alias.clone().unwrap_or(inferred_name),
+                    data_type: bound.data_type,
+                    nullable: bound.nullable,
+                });
+            }
+        }
+    }
+    Ok(Some(out_cols))
+}
+
+/// Qualify 1-part column references in `ON CONFLICT DO UPDATE` / `ON DUPLICATE KEY UPDATE`
+/// expressions with `table_name` so unqualified column names unambiguously refer to the
+/// existing target row while `EXCLUDED.col` / `VALUES(col)` refer to the proposed row.
+fn qualify_unqualified_refs(expr: &Expr, table_name: &str) -> Expr {
+    match expr {
+        Expr::ColumnRef(cr) if cr.parts.len() == 1 => Expr::ColumnRef(ColumnRefExpr {
+            node_type: cr.node_type,
+            location: cr.location,
+            parts: vec![table_name.to_string(), cr.parts[0].clone()],
+        }),
+        Expr::Binary(b) => Expr::Binary(BinaryExpr {
+            node_type: b.node_type,
+            location: b.location,
+            left: Box::new(qualify_unqualified_refs(&b.left, table_name)),
+            op: b.op,
+            right: Box::new(qualify_unqualified_refs(&b.right, table_name)),
+        }),
+        Expr::Unary(u) => Expr::Unary(UnaryExpr {
+            node_type: u.node_type,
+            location: u.location,
+            op: u.op,
+            expr: Box::new(qualify_unqualified_refs(&u.expr, table_name)),
+        }),
+        Expr::FuncCall(f) => Expr::FuncCall(FuncCallExpr {
+            node_type: f.node_type,
+            location: f.location,
+            name: f.name.clone(),
+            distinct: f.distinct,
+            args: f
+                .args
+                .iter()
+                .map(|a| qualify_unqualified_refs(a, table_name))
+                .collect(),
+        }),
+        Expr::Cast(c) => Expr::Cast(CastExpr {
+            node_type: c.node_type,
+            location: c.location,
+            expr: Box::new(qualify_unqualified_refs(&c.expr, table_name)),
+            data_type: c.data_type.clone(),
+        }),
+        Expr::Between(b) => Expr::Between(BetweenExpr {
+            node_type: b.node_type,
+            location: b.location,
+            expr: Box::new(qualify_unqualified_refs(&b.expr, table_name)),
+            low: Box::new(qualify_unqualified_refs(&b.low, table_name)),
+            high: Box::new(qualify_unqualified_refs(&b.high, table_name)),
+            negated: b.negated,
+        }),
+        Expr::InList(il) => Expr::InList(InListExpr {
+            node_type: il.node_type,
+            location: il.location,
+            expr: Box::new(qualify_unqualified_refs(&il.expr, table_name)),
+            source: match &il.source {
+                InListSource::ExprList(list) => InListSource::ExprList(
+                    list.iter()
+                        .map(|e| qualify_unqualified_refs(e, table_name))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            negated: il.negated,
+        }),
+        Expr::Case(c) => Expr::Case(CaseExpr {
+            node_type: c.node_type,
+            location: c.location,
+            operand: c
+                .operand
+                .as_ref()
+                .map(|e| Box::new(qualify_unqualified_refs(e, table_name))),
+            when_clauses: c
+                .when_clauses
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        qualify_unqualified_refs(w, table_name),
+                        qualify_unqualified_refs(t, table_name),
+                    )
+                })
+                .collect(),
+            else_clause: c
+                .else_clause
+                .as_ref()
+                .map(|e| Box::new(qualify_unqualified_refs(e, table_name))),
+        }),
+        other => other.clone(),
     }
 }

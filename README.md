@@ -2,12 +2,12 @@
 
 DappsQL is a relational database engine written in pure Rust (`std` only, zero external crates). It implements slotted-page storage, a sharded buffer pool, MVCC snapshot isolation, 3-phase ARIES crash recovery, persistent B+Tree indexes, a cost-based query planner, vectorized parallel execution, and a PostgreSQL wire protocol v3 server.
 
-You can embed it directly as a Rust crate or run it as a standalone TCP server compatible with `psql`, `psycopg2`, and other standard Postgres clients.
+You can embed it directly as a Rust crate or run it as a standalone TCP server compatible with `psql`, `psycopg2`, `psycopg3`, `pgx`, `tokio-postgres`, and other standard Postgres clients (both text and binary Extended Query Protocol v3).
 
 ## Architecture
 
 ```text
-  psql / psycopg2 / libpq           Rust application
+  psql / psycopg / pgx / libpq      Rust application
             |                              |
      PgWireServer (TCP)            Database / Session
             \                              /
@@ -246,10 +246,10 @@ Execution operates on 2048-row columnar `DataBatch` blocks with zero-copy select
 
 | Area | Supported |
 |---|---|
-| Data types | `INT8`/`TINYINT`, `INT16`/`SMALLINT`/`SMALLSERIAL`, `INT32`/`INT`/`SERIAL`, `INT64`/`BIGINT`/`BIGSERIAL`, `FLOAT32`/`REAL`, `FLOAT64`/`DOUBLE`, `BOOL`, `TEXT`/`VARCHAR`/`JSON`/`JSONB`, `BYTES`/`BYTEA`, `DATE`, `TIMESTAMP`, `UUID`, `VECTOR(n)` (`<->`, `<=>`) |
-| Queries | `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL` joins, `WITH` (CTEs), `UNION`/`INTERSECT`/`EXCEPT`, correlated and uncorrelated `IN`/`EXISTS`/scalar/derived subqueries, `GROUP BY`/`HAVING`, `ORDER BY`/`LIMIT`/`OFFSET`, `DISTINCT`, `CASE`, `CAST`, `LIKE`/`ILIKE`, `nextval`/`currval`/`setval` |
+| Data types | `INT8`/`TINYINT`, `INT16`/`SMALLINT`/`SMALLSERIAL`, `INT32`/`INT`/`SERIAL`, `INT64`/`BIGINT`/`BIGSERIAL` (checked width overflow `22003`), `NUMERIC(p, s)`/`DECIMAL(p, s)` (exact 128-bit fixed-point), `FLOAT32`/`REAL`, `FLOAT64`/`DOUBLE`, `BOOL`, `TEXT`/`VARCHAR`/`JSON`/`JSONB`, `BYTES`/`BYTEA`, `DATE`, `TIMESTAMP`, `UUID`, `VECTOR(n)` (`<->`, `<=>`) |
+| Queries | `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL` joins, `WITH` (CTEs), `UNION`/`INTERSECT`/`EXCEPT`, correlated and uncorrelated `IN`/`EXISTS`/scalar/derived subqueries, `GROUP BY`/`HAVING`, `ORDER BY`/`LIMIT`/`OFFSET` (and MySQL `LIMIT offset, count`), `DISTINCT`, `CASE`, `CAST`, `COALESCE`/`IFNULL`/`NULLIF`, `LIKE`/`ILIKE`, `nextval`/`currval`/`setval` |
 | Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, partition and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` with `OVER (PARTITION BY ... ORDER BY ...)` |
-| DML & DDL | `CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX`, `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY` (`ON DELETE`/`ON UPDATE` `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), `NOT NULL`, `DEFAULT`, `CHECK` (column and table-level), `INSERT ... ON CONFLICT DO NOTHING`, `UPDATE`, `DELETE`, `RETURNING` |
+| DML & DDL | `CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX`, `AUTO_INCREMENT`, `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY` (`ON DELETE`/`ON UPDATE` `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), `NOT NULL`, `DEFAULT`, `CHECK` (column and table-level), `INSERT IGNORE`, `ON CONFLICT ... DO NOTHING\|DO UPDATE SET`, `ON DUPLICATE KEY UPDATE` (`VALUES(col)`), `REPLACE INTO`, `UPDATE`, `DELETE`, `RETURNING`, exact SQLSTATEs (`23502`/`23503`/`23505`/`23514`/`22003`/`22012`/`3D000`) |
 | Users & Auth | `CREATE`/`ALTER`/`DROP USER\|ROLE`, `IDENTIFIED BY`/`PASSWORD`, `ROLE SUPERADMIN\|ADMIN\|READWRITE\|READONLY`, `LOCK`/`UNLOCK`, `GRANT`/`REVOKE`, `SHOW USERS`, `CURRENT_USER`, `dql_catalog.dql_users`, RFC 7677 `SCRAM-SHA-256` |
 | Transactions & ops | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM`, `CHECKPOINT`, `SET`/`SHOW`/`DISCARD`, `dql_catalog.*` system tables |
 
@@ -321,18 +321,19 @@ src/
   engine.rs              Database, Session, RBAC enforcement, parallel scans, DML/DDL, FK actions
   mvcc.rs                snapshots, CLOG, savepoints, VACUUM horizon
   wal.rs                 WAL writer, group commit, 3-phase ARIES recovery
-  planner.rs             binding, CBO, projection pruning, correlated subqueries, plan formatting
-  types.rs               DataType, ScalarValue, CompositeKey, date/time/UUID/vector
+  planner.rs             binding, CBO, projection pruning, correlated subqueries, param inference
+  types.rs               DataType, ScalarValue, exact Decimal, CompositeKey, date/time/UUID/vector
   sql/                   UTF-8 lexer, AST, recursive-descent parser
   storage/               SlottedPage, MVCC record codec, DiskPageStore, ShardedBufferPool
   index/                 BPlusTree, ConcurrentBPlusTree, .idx persistence
   execution/             vectorized operators, window functions, external spill sort
-  protocol/              PostgreSQL wire protocol v3 TCP server with SCRAM-SHA-256 auth
+  protocol/              PostgreSQL wire protocol v3 server (SCRAM-SHA-256 + text/binary extended query)
 tests/
   integration.rs         end-to-end SQL, MVCC, ARIES recovery, PG wire, CLI, spill sort tests
   crash_recovery.rs      heavy UPDATE, VACUUM, crash-cycle, and real SIGKILL torture tests
   correctness.rs         index differential oracle, catalog persistence, FK actions, SERIAL, correlated subqueries
   auth.rs                SCRAM-SHA-256 TCP wire, RBAC hierarchy, live revocation, Catalog v3 & CLI auth tests
+  v032_fixes.rs          exact NUMERIC, checked int overflow, exact SQLSTATEs, binary PG wire, MySQL syntax tests
 docs/
   page-format.md         binary page, MVCC tuple, and .idx layout
   wal-format.md          binary WAL record format and ARIES phases
@@ -356,8 +357,7 @@ Detailed format notes live in [docs/page-format.md](docs/page-format.md), [docs/
 - Concurrent readers scale across cores, but write transactions serialize behind an engine-level write gate.
 - `dappsql.wal` grows by append rather than recycling pre-allocated WAL segments, which limits single-statement durable `fsync` write throughput relative to PostgreSQL.
 - B+Tree indexes reside in memory and persist via checkpoint snapshots rather than paging through the buffer pool, so index data must fit in RAM.
-- `NUMERIC`/`DECIMAL` is currently aliased to IEEE-754 `FLOAT64` rather than exact fixed-point decimal arithmetic (planned for v0.4.0).
-- `PgWireServer` authenticates via SCRAM-SHA-256 and enforces RBAC, but does not yet terminate TLS natively and decodes extended-query parameters in text format. For public networks, place DappsQL behind a TLS proxy (e.g. stunnel, Envoy, WireGuard, or Tailscale) until native opt-in TLS lands in v0.4.0.
+- `PgWireServer` authenticates via SCRAM-SHA-256, enforces RBAC, and supports full text and binary Extended Query Protocol v3, but does not yet terminate TLS natively. For public networks, place DappsQL behind a TLS proxy (e.g. stunnel, Envoy, WireGuard, or Tailscale) until native opt-in TLS lands in v0.4.0.
 - Morsel-driven parallelism currently covers sequential scans; hash joins and hash aggregations execute single-threaded over batches.
 
 ## Testing

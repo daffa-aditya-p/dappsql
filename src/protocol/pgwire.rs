@@ -16,7 +16,7 @@ use crate::{
     engine::{Database, QueryResult, Session},
     error::{DqlError, DqlResult, ErrorCode},
     planner::OutputColumn,
-    types::ScalarValue,
+    types::{DataType, ScalarValue},
 };
 
 const SSL_REQUEST_CODE: u32 = 80_877_103;
@@ -28,6 +28,10 @@ const AUTH_SASL_CONTINUE: u32 = 11;
 const AUTH_SASL_FINAL: u32 = 12;
 const SASL_MECHANISM_SCRAM_SHA256: &str = "SCRAM-SHA-256";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Days between Unix epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
+const PG_EPOCH_DAYS: i32 = 10_957;
+/// Microseconds between Unix epoch (1970-01-01) and PostgreSQL epoch (2000-01-01 00:00:00 UTC).
+const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
 
 /// Multi-client PostgreSQL Wire Protocol v3.0 Server with RFC 7677 SCRAM-SHA-256 authentication,
 /// RBAC enforcement, anti-enumeration dummy challenges, and per-(IP, user) brute-force throttling.
@@ -152,13 +156,15 @@ pub fn is_loopback_peer(ip: IpAddr) -> bool {
 
 struct PreparedStmt {
     sql: String,
-    param_count: usize,
+    param_types: Vec<Option<DataType>>,
+    output_cols: Option<Vec<OutputColumn>>,
 }
 
 struct Portal {
     sql: String,
     params: Vec<ScalarValue>,
-    described: bool,
+    result_formats: Vec<u16>,
+    output_cols: Option<Vec<OutputColumn>>,
 }
 
 fn handle_connection(
@@ -253,6 +259,33 @@ fn handle_connection(
         return Ok(());
     }
 
+    // Validate requested database name (accepts omitted, "dappsql", "postgres", "default",
+    // the user's own name as sent by `psql -U <user>`, or the persistent data directory name).
+    let requested_db = startup_params
+        .iter()
+        .find(|(k, _)| k == "database")
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    if !requested_db.is_empty() {
+        let dir_name = db.data_dir_name();
+        let valid = requested_db.eq_ignore_ascii_case("dappsql")
+            || requested_db.eq_ignore_ascii_case("postgres")
+            || requested_db.eq_ignore_ascii_case("default")
+            || requested_db.eq_ignore_ascii_case(&username)
+            || dir_name
+                .as_deref()
+                .is_some_and(|d| requested_db.eq_ignore_ascii_case(d));
+        if !valid {
+            let _ = write_raw_fatal_error(
+                &mut writer,
+                "3D000",
+                &format!("database \"{}\" does not exist", requested_db),
+            );
+            let _ = writer.flush();
+            return Ok(());
+        }
+    }
+
     // Open authenticated RBAC session.
     let mut session = match db.new_session_as(&username) {
         Ok(s) => s,
@@ -301,9 +334,10 @@ fn handle_connection(
         .flush()
         .map_err(|e| dql_err!(ErrorCode::IoError, "pgwire::flush", "{}", e))?;
 
-    // Phase 2: Query Loop (Simple Query + Extended Query Protocol)
+    // Phase 2: Query Loop (Simple Query + Full Extended Query Protocol v3: Text + Binary)
     let mut prepared: FxHashMap<String, PreparedStmt> = FxHashMap::default();
     let mut portals: FxHashMap<String, Portal> = FxHashMap::default();
+    let mut skip_until_sync = false;
 
     loop {
         let mut tag = [0u8; 1];
@@ -326,6 +360,7 @@ fn handle_connection(
         match tag[0] {
             // 'Q' Simple Query
             b'Q' => {
+                skip_until_sync = false;
                 let sql = read_cstr(&payload, 0).0;
                 if sql.trim().is_empty() {
                     write_empty_query(&mut writer)?;
@@ -336,7 +371,7 @@ fn handle_connection(
                                 write_empty_query(&mut writer)?;
                             } else {
                                 for res in results {
-                                    write_query_result(&mut writer, &res, true)?;
+                                    write_query_result(&mut writer, &res, true, &[])?;
                                 }
                             }
                         }
@@ -352,88 +387,168 @@ fn handle_connection(
             }
             // 'P' Parse (Extended Query)
             b'P' => {
-                let (name, next) = read_cstr(&payload, 0);
-                let (sql, mut pos) = read_cstr(&payload, next);
-                let param_count = read_u16_be(&payload, &mut pos) as usize;
-                prepared.insert(name, PreparedStmt { sql, param_count });
-                write_msg(&mut writer, b'1', &[])?; // ParseComplete
+                if skip_until_sync {
+                    continue;
+                }
+                match parse_parse_payload(&payload) {
+                    Ok((name, sql, client_oids)) => {
+                        if sql.trim().is_empty() {
+                            prepared.insert(
+                                name,
+                                PreparedStmt {
+                                    sql,
+                                    param_types: Vec::new(),
+                                    output_cols: None,
+                                },
+                            );
+                            write_msg(&mut writer, b'1', &[])?; // ParseComplete
+                        } else {
+                            match session.describe_statement(&sql, &client_oids) {
+                                Ok(desc) => {
+                                    prepared.insert(
+                                        name,
+                                        PreparedStmt {
+                                            sql,
+                                            param_types: desc.param_types,
+                                            output_cols: desc.output_columns,
+                                        },
+                                    );
+                                    write_msg(&mut writer, b'1', &[])?; // ParseComplete
+                                }
+                                Err(err) => {
+                                    write_error_response(&mut writer, &err)?;
+                                    skip_until_sync = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        write_error_response(&mut writer, &err)?;
+                        skip_until_sync = true;
+                    }
+                }
             }
             // 'B' Bind (Extended Query)
             b'B' => {
-                match parse_bind_payload(&payload) {
-                    Ok((portal_name, stmt_name, params)) => {
-                        if let Some(stmt) = prepared.get(&stmt_name) {
+                if skip_until_sync {
+                    continue;
+                }
+                let (_, pos_after_portal) = read_cstr(&payload, 0);
+                let (stmt_name_peek, _) = read_cstr(&payload, pos_after_portal);
+                if let Some(stmt) = prepared.get(&stmt_name_peek) {
+                    match parse_bind_payload(&payload, &stmt.param_types) {
+                        Ok((portal_name, _, params, result_formats)) => {
                             portals.insert(
                                 portal_name,
                                 Portal {
                                     sql: stmt.sql.clone(),
                                     params,
-                                    described: false,
+                                    result_formats,
+                                    output_cols: stmt.output_cols.clone(),
                                 },
                             );
                             write_msg(&mut writer, b'2', &[])?; // BindComplete
-                        } else {
-                            write_error_response(
-                                &mut writer,
-                                &dql_err!(
-                                    ErrorCode::NotFound,
-                                    "pgwire::bind",
-                                    "prepared statement '{}' not found",
-                                    stmt_name
-                                ),
-                            )?;
+                        }
+                        Err(err) => {
+                            write_error_response(&mut writer, &err)?;
+                            skip_until_sync = true;
                         }
                     }
-                    Err(err) => {
-                        write_error_response(&mut writer, &err)?;
-                    }
+                } else {
+                    write_error_response(
+                        &mut writer,
+                        &dql_err!(
+                            ErrorCode::NotFound,
+                            "pgwire::bind",
+                            "prepared statement '{}' not found",
+                            stmt_name_peek
+                        ),
+                    )?;
+                    skip_until_sync = true;
                 }
             }
             // 'D' Describe ('S' = Statement, 'P' = Portal)
             b'D' => {
+                if skip_until_sync {
+                    continue;
+                }
                 let kind = payload.first().copied().unwrap_or(b'P');
                 let (name, _) = read_cstr(&payload, 1);
                 if kind == b'S' {
                     if let Some(stmt) = prepared.get(&name) {
-                        // Send ParameterDescription ('t')
-                        let mut pbody = Vec::with_capacity(2 + stmt.param_count * 4);
-                        pbody.extend_from_slice(&(stmt.param_count as u16).to_be_bytes());
-                        for _ in 0..stmt.param_count {
-                            pbody.extend_from_slice(&25_u32.to_be_bytes()); // TEXT OID fallback
+                        // ParameterDescription ('t') with real inferred/client OIDs
+                        let mut pbody = Vec::with_capacity(2 + stmt.param_types.len() * 4);
+                        pbody.extend_from_slice(&(stmt.param_types.len() as u16).to_be_bytes());
+                        for pt in &stmt.param_types {
+                            let oid = pt.as_ref().map_or(25_u32, DataType::pg_oid);
+                            pbody.extend_from_slice(&oid.to_be_bytes());
                         }
                         write_msg(&mut writer, b't', &pbody)?;
-                        match session.describe_query(&stmt.sql) {
-                            Ok(Some(cols)) => write_row_description(&mut writer, &cols)?,
-                            _ => write_msg(&mut writer, b'n', &[])?,
+                        match &stmt.output_cols {
+                            Some(cols) => write_row_description(&mut writer, cols, &[])?,
+                            None => write_msg(&mut writer, b'n', &[])?,
                         }
                     } else {
-                        write_msg(&mut writer, b'n', &[])?;
+                        write_error_response(
+                            &mut writer,
+                            &dql_err!(
+                                ErrorCode::NotFound,
+                                "pgwire::describe",
+                                "prepared statement '{}' not found",
+                                name
+                            ),
+                        )?;
+                        skip_until_sync = true;
                     }
-                } else if let Some(portal) = portals.get_mut(&name) {
-                    match session.describe_query(&portal.sql) {
-                        Ok(Some(cols)) => {
-                            portal.described = true;
-                            write_row_description(&mut writer, &cols)?;
+                } else if let Some(portal) = portals.get(&name) {
+                    match &portal.output_cols {
+                        Some(cols) => {
+                            write_row_description(&mut writer, cols, &portal.result_formats)?;
                         }
-                        _ => write_msg(&mut writer, b'n', &[])?,
+                        None => write_msg(&mut writer, b'n', &[])?,
                     }
                 } else {
-                    write_msg(&mut writer, b'n', &[])?;
+                    write_error_response(
+                        &mut writer,
+                        &dql_err!(
+                            ErrorCode::NotFound,
+                            "pgwire::describe",
+                            "portal '{}' not found",
+                            name
+                        ),
+                    )?;
+                    skip_until_sync = true;
                 }
             }
-            // 'E' Execute
+            // 'E' Execute (Extended Query — RowDescription is only sent on Describe, never on Execute)
             b'E' => {
+                if skip_until_sync {
+                    continue;
+                }
                 let (portal_name, _) = read_cstr(&payload, 0);
                 if let Some(portal) = portals.get(&portal_name) {
-                    let send_row_desc = !portal.described;
-                    match session.execute_params(&portal.sql, &portal.params) {
-                        Ok(results) => {
-                            for res in results {
-                                write_query_result(&mut writer, &res, send_row_desc)?;
+                    if portal.sql.trim().is_empty() {
+                        write_empty_query(&mut writer)?;
+                    } else {
+                        match session.execute_params(&portal.sql, &portal.params) {
+                            Ok(results) => {
+                                if results.is_empty() {
+                                    write_empty_query(&mut writer)?;
+                                } else {
+                                    for res in results {
+                                        write_query_result(
+                                            &mut writer,
+                                            &res,
+                                            false,
+                                            &portal.result_formats,
+                                        )?;
+                                    }
+                                }
                             }
-                        }
-                        Err(err) => {
-                            write_error_response(&mut writer, &err)?;
+                            Err(err) => {
+                                write_error_response(&mut writer, &err)?;
+                                skip_until_sync = true;
+                            }
                         }
                     }
                 } else {
@@ -446,10 +561,20 @@ fn handle_connection(
                             portal_name
                         ),
                     )?;
+                    skip_until_sync = true;
                 }
+            }
+            // 'H' Flush
+            b'H' => {
+                writer
+                    .flush()
+                    .map_err(|e| dql_err!(ErrorCode::IoError, "pgwire::flush", "{}", e))?;
             }
             // 'C' Close
             b'C' => {
+                if skip_until_sync {
+                    continue;
+                }
                 if !payload.is_empty() {
                     let kind = payload[0];
                     let (name, _) = read_cstr(&payload, 1);
@@ -463,6 +588,7 @@ fn handle_connection(
             }
             // 'S' Sync
             b'S' => {
+                skip_until_sync = false;
                 write_ready_for_query(&mut writer, txn_status_byte(&session))?;
                 writer
                     .flush()
@@ -692,36 +818,111 @@ fn parse_startup_params(buf: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-fn parse_bind_payload(payload: &[u8]) -> DqlResult<(String, String, Vec<ScalarValue>)> {
+#[inline]
+fn resolve_format_code(formats: &[u16], idx: usize) -> u16 {
+    if formats.is_empty() {
+        0
+    } else if formats.len() == 1 {
+        formats[0]
+    } else {
+        formats.get(idx).copied().unwrap_or(0)
+    }
+}
+
+fn parse_parse_payload(payload: &[u8]) -> DqlResult<(String, String, Vec<u32>)> {
+    let (name, next) = read_cstr(payload, 0);
+    let (sql, mut pos) = read_cstr(payload, next);
+    if pos + 2 > payload.len() {
+        return Ok((name, sql, Vec::new()));
+    }
+    let oid_count = read_u16_be(payload, &mut pos) as usize;
+    let oid_bytes = oid_count.checked_mul(4).ok_or_else(|| {
+        dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::parse",
+            "parameter OID count overflow"
+        )
+    })?;
+    let end = pos.checked_add(oid_bytes).ok_or_else(|| {
+        dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::parse",
+            "truncated parse parameter OIDs"
+        )
+    })?;
+    if end > payload.len() {
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::parse",
+            "truncated parse parameter OIDs"
+        ));
+    }
+    let mut oids = Vec::with_capacity(oid_count);
+    for _ in 0..oid_count {
+        let oid = u32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]);
+        pos += 4;
+        oids.push(oid);
+    }
+    Ok((name, sql, oids))
+}
+
+fn parse_bind_payload(
+    payload: &[u8],
+    expected_types: &[Option<DataType>],
+) -> DqlResult<(String, String, Vec<ScalarValue>, Vec<u16>)> {
     let (portal_name, pos) = read_cstr(payload, 0);
     let (stmt_name, mut pos) = read_cstr(payload, pos);
-    // Skip param format codes with checked bounds
+    if pos + 2 > payload.len() {
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::bind",
+            "truncated bind format code count"
+        ));
+    }
     let fmt_count = read_u16_be(payload, &mut pos) as usize;
-    let skip_bytes = fmt_count.checked_mul(2).ok_or_else(|| {
+    let fmt_bytes = fmt_count.checked_mul(2).ok_or_else(|| {
         dql_err!(
             ErrorCode::ProtocolError,
             "pgwire::bind",
             "format count overflow"
         )
     })?;
-    pos = pos.checked_add(skip_bytes).ok_or_else(|| {
-        dql_err!(
-            ErrorCode::ProtocolError,
-            "pgwire::bind",
-            "truncated bind format codes"
-        )
-    })?;
-    if pos > payload.len() {
+    if pos.checked_add(fmt_bytes).is_none_or(|e| e > payload.len()) {
         return Err(dql_err!(
             ErrorCode::ProtocolError,
             "pgwire::bind",
-            "truncated bind payload"
+            "truncated bind format codes"
         ));
     }
-    // Read parameter values with checked bounds
+    let mut param_formats = Vec::with_capacity(fmt_count);
+    for _ in 0..fmt_count {
+        let code = read_u16_be(payload, &mut pos);
+        if code > 1 {
+            return Err(dql_err!(
+                ErrorCode::ProtocolError,
+                "pgwire::bind",
+                "unsupported parameter format code {}",
+                code
+            ));
+        }
+        param_formats.push(code);
+    }
+
+    if pos + 2 > payload.len() {
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::bind",
+            "truncated bind parameter count"
+        ));
+    }
     let param_count = read_u16_be(payload, &mut pos) as usize;
     let mut params = Vec::with_capacity(param_count.min(1024));
-    for _ in 0..param_count {
+    for i in 0..param_count {
         if pos + 4 > payload.len() {
             return Err(dql_err!(
                 ErrorCode::ProtocolError,
@@ -748,19 +949,523 @@ fn parse_bind_payload(payload: &[u8]) -> DqlResult<(String, String, Vec<ScalarVa
                     "truncated bind parameter value"
                 ));
             };
-            let s = String::from_utf8_lossy(slice).to_string();
             pos = end;
-            // Smart literal inference for text-format parameters
-            if let Ok(i) = s.parse::<i64>() {
-                params.push(ScalarValue::Int64(i));
-            } else if let Ok(f) = s.parse::<f64>() {
-                params.push(ScalarValue::Float64(f));
-            } else {
-                params.push(ScalarValue::Text(s));
-            }
+            let fmt = resolve_format_code(&param_formats, i);
+            let expected = expected_types.get(i).and_then(|t| t.as_ref());
+            params.push(decode_pg_param(slice, fmt, expected)?);
         }
     }
-    Ok((portal_name, stmt_name, params))
+
+    // Read result-column format codes
+    let mut result_formats = Vec::new();
+    if pos + 2 <= payload.len() {
+        let rfmt_count = read_u16_be(payload, &mut pos) as usize;
+        let rfmt_bytes = rfmt_count.checked_mul(2).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::ProtocolError,
+                "pgwire::bind",
+                "result format count overflow"
+            )
+        })?;
+        if pos
+            .checked_add(rfmt_bytes)
+            .is_none_or(|e| e > payload.len())
+        {
+            return Err(dql_err!(
+                ErrorCode::ProtocolError,
+                "pgwire::bind",
+                "truncated bind result format codes"
+            ));
+        }
+        result_formats.reserve(rfmt_count);
+        for _ in 0..rfmt_count {
+            let code = read_u16_be(payload, &mut pos);
+            if code > 1 {
+                return Err(dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "unsupported result format code {}",
+                    code
+                ));
+            }
+            result_formats.push(code);
+        }
+    }
+
+    Ok((portal_name, stmt_name, params, result_formats))
+}
+
+fn decode_pg_param(slice: &[u8], fmt: u16, expected: Option<&DataType>) -> DqlResult<ScalarValue> {
+    if fmt == 0 {
+        let s = std::str::from_utf8(slice)
+            .map_err(|_| {
+                dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid UTF-8 in text parameter"
+                )
+            })?
+            .to_string();
+        return match expected {
+            None | Some(DataType::Text) => Ok(ScalarValue::Text(s)),
+            Some(dt) => ScalarValue::Text(s).cast_to(dt),
+        };
+    }
+
+    // Binary format (fmt == 1)
+    match expected {
+        Some(DataType::Bool) => {
+            if slice.len() != 1 {
+                return Err(dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid binary bool length {}",
+                    slice.len()
+                ));
+            }
+            Ok(ScalarValue::Bool(slice[0] != 0))
+        }
+        Some(DataType::Int8) => match slice.len() {
+            1 => Ok(ScalarValue::Int8(slice[0] as i8)),
+            2 => {
+                let v = i16::from_be_bytes([slice[0], slice[1]]);
+                i8::try_from(v).map(ScalarValue::Int8).map_err(|_| {
+                    dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "pgwire::bind",
+                        "binary int8 out of range"
+                    )
+                })
+            }
+            n => Err(dql_err!(
+                ErrorCode::ProtocolError,
+                "pgwire::bind",
+                "invalid binary int8 length {}",
+                n
+            )),
+        },
+        Some(DataType::Int16) => {
+            if slice.len() != 2 {
+                return Err(dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid binary int16 length {}",
+                    slice.len()
+                ));
+            }
+            Ok(ScalarValue::Int16(i16::from_be_bytes([slice[0], slice[1]])))
+        }
+        Some(DataType::Int32) => match slice.len() {
+            4 => Ok(ScalarValue::Int32(i32::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3],
+            ]))),
+            2 => Ok(ScalarValue::Int32(
+                i16::from_be_bytes([slice[0], slice[1]]) as i32
+            )),
+            n => Err(dql_err!(
+                ErrorCode::ProtocolError,
+                "pgwire::bind",
+                "invalid binary int32 length {}",
+                n
+            )),
+        },
+        Some(DataType::Int64) => match slice.len() {
+            8 => Ok(ScalarValue::Int64(i64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]))),
+            4 => Ok(ScalarValue::Int64(
+                i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as i64,
+            )),
+            2 => Ok(ScalarValue::Int64(
+                i16::from_be_bytes([slice[0], slice[1]]) as i64
+            )),
+            n => Err(dql_err!(
+                ErrorCode::ProtocolError,
+                "pgwire::bind",
+                "invalid binary int64 length {}",
+                n
+            )),
+        },
+        Some(DataType::Float32) => {
+            if slice.len() != 4 {
+                return Err(dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid binary float32 length {}",
+                    slice.len()
+                ));
+            }
+            Ok(ScalarValue::Float32(f32::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3],
+            ])))
+        }
+        Some(DataType::Float64) => {
+            match slice.len() {
+                8 => Ok(ScalarValue::Float64(f64::from_be_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]))),
+                4 => Ok(ScalarValue::Float64(f32::from_be_bytes([
+                    slice[0], slice[1], slice[2], slice[3],
+                ]) as f64)),
+                n => Err(dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid binary float64 length {}",
+                    n
+                )),
+            }
+        }
+        Some(DataType::Decimal(p, s)) => {
+            let (m, sc) = decode_pg_numeric_binary(slice)?;
+            let (fm, fs) = crate::types::decimal_fit_column(m, sc, *p, *s)?;
+            Ok(ScalarValue::Decimal(fm, fs))
+        }
+        Some(DataType::Date) => {
+            if slice.len() != 4 {
+                return Err(dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid binary date length {}",
+                    slice.len()
+                ));
+            }
+            let pg_days = i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
+            let unix_days = pg_days.checked_add(PG_EPOCH_DAYS).ok_or_else(|| {
+                dql_err!(
+                    ErrorCode::NumericOverflow,
+                    "pgwire::bind",
+                    "date value out of range"
+                )
+            })?;
+            Ok(ScalarValue::Date(unix_days))
+        }
+        Some(DataType::Timestamp) => {
+            if slice.len() != 8 {
+                return Err(dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid binary timestamp length {}",
+                    slice.len()
+                ));
+            }
+            let pg_us = i64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]);
+            let unix_us = pg_us.checked_add(PG_EPOCH_MICROS).ok_or_else(|| {
+                dql_err!(
+                    ErrorCode::NumericOverflow,
+                    "pgwire::bind",
+                    "timestamp value out of range"
+                )
+            })?;
+            Ok(ScalarValue::Timestamp(unix_us))
+        }
+        Some(DataType::Uuid) => {
+            if slice.len() != 16 {
+                return Err(dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid binary uuid length {}",
+                    slice.len()
+                ));
+            }
+            let mut u = [0u8; 16];
+            u.copy_from_slice(slice);
+            Ok(ScalarValue::Uuid(u))
+        }
+        Some(DataType::Bytes) => Ok(ScalarValue::Bytes(slice.to_vec())),
+        Some(DataType::Text) => {
+            let s = std::str::from_utf8(slice).map_err(|_| {
+                dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid UTF-8 in binary text parameter"
+                )
+            })?;
+            Ok(ScalarValue::Text(s.to_string()))
+        }
+        Some(DataType::Vector(dim)) => {
+            let s = std::str::from_utf8(slice).map_err(|_| {
+                dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "invalid UTF-8 in vector parameter"
+                )
+            })?;
+            ScalarValue::Text(s.to_string()).cast_to(&DataType::Vector(*dim))
+        }
+        None => match std::str::from_utf8(slice) {
+            Ok(s) => Ok(ScalarValue::Text(s.to_string())),
+            Err(_) => Ok(ScalarValue::Bytes(slice.to_vec())),
+        },
+    }
+}
+
+/// Decode PostgreSQL binary `NUMERIC` (OID 1700) base-10000 representation into exact `(mantissa, scale)`.
+pub(crate) fn decode_pg_numeric_binary(bytes: &[u8]) -> DqlResult<(i128, u8)> {
+    if bytes.len() < 8 {
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::numeric",
+            "truncated binary NUMERIC header"
+        ));
+    }
+    let ndigits = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    let weight = i16::from_be_bytes([bytes[2], bytes[3]]);
+    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let dscale = u16::from_be_bytes([bytes[6], bytes[7]]);
+    if bytes.len() != 8 + ndigits * 2 {
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::numeric",
+            "invalid binary NUMERIC length {} for {} digits",
+            bytes.len(),
+            ndigits
+        ));
+    }
+    if sign != 0x0000 && sign != 0x4000 {
+        return Err(dql_err!(
+            ErrorCode::TypeError,
+            "pgwire::numeric",
+            "NUMERIC NaN/Infinity is not supported"
+        ));
+    }
+    if dscale as u8 > crate::types::MAX_DECIMAL_SCALE
+        || dscale > crate::types::MAX_DECIMAL_SCALE as u16
+    {
+        return Err(dql_err!(
+            ErrorCode::NumericOverflow,
+            "pgwire::numeric",
+            "NUMERIC scale {} exceeds maximum {}",
+            dscale,
+            crate::types::MAX_DECIMAL_SCALE
+        ));
+    }
+    if ndigits == 0 {
+        return Ok((0, dscale as u8));
+    }
+    let min_exp = 4 * (weight as i32 - (ndigits as i32 - 1));
+    let work_scale_i32 = (dscale as i32).max((-min_exp).max(0));
+    if work_scale_i32 > crate::types::MAX_DECIMAL_SCALE as i32 {
+        return Err(dql_err!(
+            ErrorCode::NumericOverflow,
+            "pgwire::numeric",
+            "binary NUMERIC scale overflow"
+        ));
+    }
+    let mut acc: u128 = 0;
+    for i in 0..ndigits {
+        let off = 8 + i * 2;
+        let d = u16::from_be_bytes([bytes[off], bytes[off + 1]]);
+        if d >= 10_000 {
+            return Err(dql_err!(
+                ErrorCode::ProtocolError,
+                "pgwire::numeric",
+                "invalid base-10000 digit {} in binary NUMERIC",
+                d
+            ));
+        }
+        if d == 0 {
+            continue;
+        }
+        let exp10 = 4 * (weight as i32 - i as i32) + work_scale_i32;
+        if exp10 < 0 || exp10 > crate::types::MAX_DECIMAL_PRECISION as i32 {
+            return Err(dql_err!(
+                ErrorCode::NumericOverflow,
+                "pgwire::numeric",
+                "binary NUMERIC magnitude overflow"
+            ));
+        }
+        let mult = crate::types::pow10_u128(exp10 as u8).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::NumericOverflow,
+                "pgwire::numeric",
+                "binary NUMERIC magnitude overflow"
+            )
+        })?;
+        let term = (d as u128).checked_mul(mult).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::NumericOverflow,
+                "pgwire::numeric",
+                "binary NUMERIC overflow"
+            )
+        })?;
+        acc = acc.checked_add(term).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::NumericOverflow,
+                "pgwire::numeric",
+                "binary NUMERIC overflow"
+            )
+        })?;
+    }
+    let signed = if sign == 0x4000 {
+        if acc == (i128::MAX as u128) + 1 {
+            i128::MIN
+        } else {
+            -i128::try_from(acc).map_err(|_| {
+                dql_err!(
+                    ErrorCode::NumericOverflow,
+                    "pgwire::numeric",
+                    "binary NUMERIC overflow"
+                )
+            })?
+        }
+    } else {
+        i128::try_from(acc).map_err(|_| {
+            dql_err!(
+                ErrorCode::NumericOverflow,
+                "pgwire::numeric",
+                "binary NUMERIC overflow"
+            )
+        })?
+    };
+    let final_scale = dscale as u8;
+    let final_mantissa = if work_scale_i32 as u8 > final_scale {
+        crate::types::decimal_rescale(signed, work_scale_i32 as u8, final_scale)?
+    } else {
+        signed
+    };
+    Ok((final_mantissa, final_scale))
+}
+
+/// Encode exact `(mantissa, scale)` into PostgreSQL binary `NUMERIC` (OID 1700) base-10000 wire format.
+pub(crate) fn encode_pg_numeric_binary(mantissa: i128, scale: u8) -> Vec<u8> {
+    let dscale = scale as u16;
+    if mantissa == 0 {
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(&0_u16.to_be_bytes());
+        out.extend_from_slice(&0_i16.to_be_bytes());
+        out.extend_from_slice(&0x0000_u16.to_be_bytes());
+        out.extend_from_slice(&dscale.to_be_bytes());
+        return out;
+    }
+    let sign: u16 = if mantissa < 0 { 0x4000 } else { 0x0000 };
+    let digits_str = mantissa.unsigned_abs().to_string();
+    let s = scale as usize;
+    let (int_str, frac_str): (String, String) = if s == 0 {
+        (digits_str, String::new())
+    } else if digits_str.len() <= s {
+        let mut frac = "0".repeat(s - digits_str.len());
+        frac.push_str(&digits_str);
+        (String::new(), frac)
+    } else {
+        let split = digits_str.len() - s;
+        (
+            digits_str[..split].to_string(),
+            digits_str[split..].to_string(),
+        )
+    };
+
+    // Group integer digits from the right in base-10000 chunks.
+    let mut int_groups: Vec<u16> = Vec::new();
+    let int_trimmed = int_str.trim_start_matches('0');
+    if !int_trimmed.is_empty() {
+        let rem = int_trimmed.len() % 4;
+        let mut idx = 0;
+        if rem > 0 {
+            int_groups.push(int_trimmed[..rem].parse::<u16>().unwrap_or(0));
+            idx = rem;
+        }
+        while idx < int_trimmed.len() {
+            int_groups.push(int_trimmed[idx..idx + 4].parse::<u16>().unwrap_or(0));
+            idx += 4;
+        }
+    }
+
+    // Pad fractional digits on the right to a multiple of 4 and group in base-10000 chunks.
+    let mut frac_groups: Vec<u16> = Vec::new();
+    if !frac_str.is_empty() {
+        let mut padded = frac_str;
+        let rem = padded.len() % 4;
+        if rem > 0 {
+            for _ in 0..(4 - rem) {
+                padded.push('0');
+            }
+        }
+        let mut idx = 0;
+        while idx < padded.len() {
+            frac_groups.push(padded[idx..idx + 4].parse::<u16>().unwrap_or(0));
+            idx += 4;
+        }
+    }
+
+    let (weight, mut pg_digits): (i16, Vec<u16>) = if !int_groups.is_empty() {
+        let w = (int_groups.len() as i16) - 1;
+        int_groups.extend(frac_groups);
+        (w, int_groups)
+    } else {
+        let lz = frac_groups.iter().take_while(|&&d| d == 0).count();
+        let w = -(lz as i16) - 1;
+        (w, frac_groups[lz..].to_vec())
+    };
+
+    while pg_digits.last() == Some(&0) {
+        pg_digits.pop();
+    }
+
+    let mut out = Vec::with_capacity(8 + pg_digits.len() * 2);
+    out.extend_from_slice(&(pg_digits.len() as u16).to_be_bytes());
+    out.extend_from_slice(&weight.to_be_bytes());
+    out.extend_from_slice(&sign.to_be_bytes());
+    out.extend_from_slice(&dscale.to_be_bytes());
+    for d in pg_digits {
+        out.extend_from_slice(&d.to_be_bytes());
+    }
+    out
+}
+
+fn encode_pg_binary(val: &ScalarValue) -> Vec<u8> {
+    match val {
+        ScalarValue::Bool(b) => vec![u8::from(*b)],
+        ScalarValue::Int8(v) => (*v as i16).to_be_bytes().to_vec(),
+        ScalarValue::Int16(v) => v.to_be_bytes().to_vec(),
+        ScalarValue::Int32(v) => v.to_be_bytes().to_vec(),
+        ScalarValue::Int64(v) => v.to_be_bytes().to_vec(),
+        ScalarValue::Float32(v) => v.to_be_bytes().to_vec(),
+        ScalarValue::Float64(v) => v.to_be_bytes().to_vec(),
+        ScalarValue::Decimal(m, s) => encode_pg_numeric_binary(*m, *s),
+        ScalarValue::Text(s) => s.as_bytes().to_vec(),
+        ScalarValue::Bytes(b) => b.clone(),
+        ScalarValue::Date(d) => d.saturating_sub(PG_EPOCH_DAYS).to_be_bytes().to_vec(),
+        ScalarValue::Timestamp(t) => t.saturating_sub(PG_EPOCH_MICROS).to_be_bytes().to_vec(),
+        ScalarValue::Uuid(u) => u.to_vec(),
+        ScalarValue::Vector(_) => val.to_string().into_bytes(),
+        ScalarValue::Null => Vec::new(),
+    }
+}
+
+fn encode_pg_text(val: &ScalarValue) -> String {
+    match val {
+        ScalarValue::Bool(b) => if *b { "t" } else { "f" }.to_string(),
+        ScalarValue::Bytes(bytes) => {
+            let mut out = String::with_capacity(2 + bytes.len() * 2);
+            out.push_str("\\x");
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{:02x}", b);
+            }
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+fn pg_type_size(dt: &DataType) -> i16 {
+    match dt {
+        DataType::Bool => 1,
+        DataType::Int8 | DataType::Int16 => 2,
+        DataType::Int32 | DataType::Float32 | DataType::Date => 4,
+        DataType::Int64 | DataType::Float64 | DataType::Timestamp => 8,
+        DataType::Uuid => 16,
+        _ => -1,
+    }
+}
+
+fn pg_type_modifier(dt: &DataType) -> i32 {
+    match dt {
+        DataType::Decimal(p, s) if *p > 0 => (((*p as i32) << 16) | (*s as i32)) + 4,
+        _ => -1,
+    }
 }
 
 fn txn_status_byte(session: &Session) -> u8 {
@@ -771,14 +1476,15 @@ fn write_query_result<W: Write>(
     w: &mut W,
     result: &QueryResult,
     send_row_desc: bool,
+    result_formats: &[u16],
 ) -> DqlResult<()> {
     match result {
         QueryResult::Rows { columns, rows } => {
             if send_row_desc {
-                write_row_description(w, columns)?;
+                write_row_description(w, columns, result_formats)?;
             }
             for row in rows {
-                write_data_row(w, row)?;
+                write_data_row(w, row, result_formats)?;
             }
             write_command_complete(w, &format!("SELECT {}", rows.len()))?;
         }
@@ -787,14 +1493,14 @@ fn write_query_result<W: Write>(
                 let cols = vec![OutputColumn {
                     table_alias: None,
                     name: "QUERY PLAN".to_string(),
-                    data_type: crate::types::DataType::Text,
+                    data_type: DataType::Text,
                     nullable: false,
                 }];
-                write_row_description(w, &cols)?;
+                write_row_description(w, &cols, result_formats)?;
             }
             let lines: Vec<&str> = plan.lines().collect();
             for line in &lines {
-                write_data_row(w, &[ScalarValue::Text((*line).to_string())])?;
+                write_data_row(w, &[ScalarValue::Text((*line).to_string())], result_formats)?;
             }
             write_command_complete(w, &format!("EXPLAIN {}", lines.len()))?;
         }
@@ -881,30 +1587,43 @@ fn write_command_complete<W: Write>(w: &mut W, tag: &str) -> DqlResult<()> {
     write_msg(w, b'C', &body)
 }
 
-fn write_row_description<W: Write>(w: &mut W, cols: &[OutputColumn]) -> DqlResult<()> {
+fn write_row_description<W: Write>(
+    w: &mut W,
+    cols: &[OutputColumn],
+    result_formats: &[u16],
+) -> DqlResult<()> {
     let mut body = Vec::with_capacity(2 + cols.len() * 32);
     body.extend_from_slice(&(cols.len() as u16).to_be_bytes());
-    for col in cols {
+    for (idx, col) in cols.iter().enumerate() {
+        let fmt = resolve_format_code(result_formats, idx);
         body.extend_from_slice(col.name.as_bytes());
         body.push(0);
         body.extend_from_slice(&0_u32.to_be_bytes()); // table OID
         body.extend_from_slice(&0_u16.to_be_bytes()); // column attr num
         body.extend_from_slice(&col.data_type.pg_oid().to_be_bytes());
-        body.extend_from_slice(&(-1_i16).to_be_bytes()); // type size
-        body.extend_from_slice(&(-1_i32).to_be_bytes()); // type modifier
-        body.extend_from_slice(&0_u16.to_be_bytes()); // text format code
+        body.extend_from_slice(&pg_type_size(&col.data_type).to_be_bytes());
+        body.extend_from_slice(&pg_type_modifier(&col.data_type).to_be_bytes());
+        body.extend_from_slice(&fmt.to_be_bytes());
     }
     write_msg(w, b'T', &body)
 }
 
-fn write_data_row<W: Write>(w: &mut W, row: &[ScalarValue]) -> DqlResult<()> {
+fn write_data_row<W: Write>(
+    w: &mut W,
+    row: &[ScalarValue],
+    result_formats: &[u16],
+) -> DqlResult<()> {
     let mut body = Vec::with_capacity(2 + row.len() * 12);
     body.extend_from_slice(&(row.len() as u16).to_be_bytes());
-    for val in row {
+    for (idx, val) in row.iter().enumerate() {
         if val.is_null() {
             body.extend_from_slice(&(-1_i32).to_be_bytes());
+        } else if resolve_format_code(result_formats, idx) == 1 {
+            let bytes = encode_pg_binary(val);
+            body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+            body.extend_from_slice(&bytes);
         } else {
-            let text = val.to_string();
+            let text = encode_pg_text(val);
             let bytes = text.as_bytes();
             body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
             body.extend_from_slice(bytes);
@@ -1027,7 +1746,30 @@ mod tests {
         bad.extend_from_slice(&0u16.to_be_bytes());
         bad.extend_from_slice(&1u16.to_be_bytes());
         bad.extend_from_slice(&999_999i32.to_be_bytes());
-        let err = parse_bind_payload(&bad).unwrap_err();
+        let err = parse_bind_payload(&bad, &[]).unwrap_err();
         assert_eq!(err.error_code, ErrorCode::ProtocolError);
+    }
+
+    #[test]
+    fn pg_numeric_binary_codec_round_trip() {
+        let cases = [
+            "0",
+            "0.00",
+            "0.1",
+            "0.3",
+            "0.005",
+            "0.00005",
+            "-0.00005",
+            "12345.67",
+            "-98765432101234567890.12345678",
+            "10000",
+            "10000.0001",
+        ];
+        for s in cases {
+            let (m, sc) = crate::types::parse_decimal(s).unwrap();
+            let bin = encode_pg_numeric_binary(m, sc);
+            let (dm, dsc) = decode_pg_numeric_binary(&bin).unwrap();
+            assert_eq!((dm, dsc), (m, sc), "round-trip failed for {s}");
+        }
     }
 }

@@ -359,21 +359,25 @@ fn eval_single_window(
 struct WindowAggState {
     func: WindowFunction,
     is_float: bool,
+    is_decimal: bool,
     count: i64,
     sum_i: i64,
     sum_f: f64,
+    sum_d: (i128, u8),
     has_val: bool,
     best: Option<ScalarValue>,
 }
 
 impl WindowAggState {
-    fn new(func: WindowFunction, is_float: bool) -> Self {
+    fn new(func: WindowFunction, output_type: &DataType) -> Self {
         Self {
             func,
-            is_float,
+            is_float: output_type.is_float(),
+            is_decimal: output_type.is_decimal(),
             count: 0,
             sum_i: 0,
             sum_f: 0.0,
+            sum_d: (0, 0),
             has_val: false,
             best: None,
         }
@@ -401,7 +405,10 @@ impl WindowAggState {
                 let v = eval_scalar_expr(&wcall.args[0].expr, batch, row_idx, source, batch_size)?;
                 if !v.is_null() {
                     self.has_val = true;
-                    if self.is_float {
+                    if self.is_decimal {
+                        let (m, s) = v.as_decimal().unwrap_or((0, 0));
+                        self.sum_d = crate::types::decimal_add(self.sum_d.0, self.sum_d.1, m, s)?;
+                    } else if self.is_float {
                         self.sum_f += v.as_f64().unwrap_or(0.0);
                     } else {
                         self.sum_i = self.sum_i.wrapping_add(v.as_i64().unwrap_or(0));
@@ -412,7 +419,12 @@ impl WindowAggState {
                 let v = eval_scalar_expr(&wcall.args[0].expr, batch, row_idx, source, batch_size)?;
                 if !v.is_null() {
                     self.count += 1;
-                    self.sum_f += v.as_f64().unwrap_or(0.0);
+                    if self.is_decimal {
+                        let (m, s) = v.as_decimal().unwrap_or((0, 0));
+                        self.sum_d = crate::types::decimal_add(self.sum_d.0, self.sum_d.1, m, s)?;
+                    } else {
+                        self.sum_f += v.as_f64().unwrap_or(0.0);
+                    }
                 }
             }
             WindowFunction::Min => {
@@ -456,6 +468,8 @@ impl WindowAggState {
             WindowFunction::Sum => {
                 if !self.has_val {
                     ScalarValue::Null
+                } else if self.is_decimal {
+                    ScalarValue::Decimal(self.sum_d.0, self.sum_d.1)
                 } else if self.is_float {
                     ScalarValue::Float64(self.sum_f)
                 } else {
@@ -465,6 +479,16 @@ impl WindowAggState {
             WindowFunction::Avg => {
                 if self.count == 0 {
                     ScalarValue::Null
+                } else if self.is_decimal {
+                    match crate::types::decimal_div(
+                        self.sum_d.0,
+                        self.sum_d.1,
+                        self.count as i128,
+                        0,
+                    ) {
+                        Ok((m, s)) => ScalarValue::Decimal(m, s),
+                        Err(_) => ScalarValue::Null,
+                    }
                 } else {
                     ScalarValue::Float64(self.sum_f / self.count as f64)
                 }
@@ -486,7 +510,7 @@ fn eval_aggregate_window(
     batch_size: usize,
     result: &mut [ScalarValue],
 ) -> DqlResult<()> {
-    let mut state = WindowAggState::new(wcall.func, wcall.output_type == DataType::Float64);
+    let mut state = WindowAggState::new(wcall.func, &wcall.output_type);
 
     match order_keys {
         // No ORDER BY -> entire partition aggregate!

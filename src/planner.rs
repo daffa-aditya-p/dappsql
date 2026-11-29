@@ -1947,7 +1947,9 @@ impl<'a> QueryPlanner<'a> {
                                 })?,
                                 input_schema,
                             )?;
-                            let out = if a.data_type.is_float() {
+                            let out = if a.data_type.is_decimal() {
+                                DataType::Decimal(0, 0)
+                            } else if a.data_type.is_float() {
                                 DataType::Float64
                             } else {
                                 DataType::Int64
@@ -1965,7 +1967,12 @@ impl<'a> QueryPlanner<'a> {
                                 })?,
                                 input_schema,
                             )?;
-                            (AggregateFunction::Avg, vec![a], DataType::Float64)
+                            let out = if a.data_type.is_decimal() {
+                                DataType::Decimal(0, 0)
+                            } else {
+                                DataType::Float64
+                            };
+                            (AggregateFunction::Avg, vec![a], out)
                         }
                         "MIN" => {
                             let a = self.bind_expr(
@@ -3043,14 +3050,23 @@ fn build_bound_window_call(
             }
         }
         "SUM" => {
-            let dt = if args.first().is_some_and(|a| a.data_type.is_float()) {
+            let dt = if args.first().is_some_and(|a| a.data_type.is_decimal()) {
+                DataType::Decimal(0, 0)
+            } else if args.first().is_some_and(|a| a.data_type.is_float()) {
                 DataType::Float64
             } else {
                 DataType::Int64
             };
             (WindowFunction::Sum, dt, true)
         }
-        "AVG" => (WindowFunction::Avg, DataType::Float64, true),
+        "AVG" => {
+            let dt = if args.first().is_some_and(|a| a.data_type.is_decimal()) {
+                DataType::Decimal(0, 0)
+            } else {
+                DataType::Float64
+            };
+            (WindowFunction::Avg, dt, true)
+        }
         "MIN" => {
             let dt = args
                 .first()
@@ -3273,21 +3289,39 @@ fn infer_func_return_type(name: &str, args: &[TypedExpr]) -> DqlResult<DataType>
         "SUM" => Ok(args
             .first()
             .map(|a| {
-                if a.data_type.is_float() {
+                if a.data_type.is_decimal() {
+                    DataType::Decimal(0, 0)
+                } else if a.data_type.is_float() {
                     DataType::Float64
                 } else {
                     DataType::Int64
                 }
             })
             .unwrap_or(DataType::Int64)),
-        "AVG" | "SQRT" | "POWER" | "POW" | "LN" | "LOG" | "EXP" | "COSINE_SIMILARITY"
-        | "L2_DISTANCE" | "COSINE_DISTANCE" | "VECTOR_DISTANCE" => Ok(DataType::Float64),
-        "ABS" | "ROUND" | "FLOOR" | "CEIL" | "CEILING" | "MIN" | "MAX" | "COALESCE" | "NULLIF" => {
-            Ok(args
-                .first()
-                .map(|a| a.data_type.clone())
-                .unwrap_or(DataType::Text))
+        "AVG" => Ok(if args.first().is_some_and(|a| a.data_type.is_decimal()) {
+            DataType::Decimal(0, 0)
+        } else {
+            DataType::Float64
+        }),
+        "SQRT" | "POWER" | "POW" | "LN" | "LOG" | "EXP" | "COSINE_SIMILARITY" | "L2_DISTANCE"
+        | "COSINE_DISTANCE" | "VECTOR_DISTANCE" => Ok(DataType::Float64),
+        "ROUND" | "FLOOR" | "CEIL" | "CEILING" => {
+            Ok(if args.first().is_some_and(|a| a.data_type.is_decimal()) {
+                DataType::Decimal(0, 0)
+            } else {
+                DataType::Float64
+            })
         }
+        "ABS" | "MIN" | "MAX" | "NULLIF" => Ok(args
+            .first()
+            .map(|a| a.data_type.clone())
+            .unwrap_or(DataType::Text)),
+        "COALESCE" | "IFNULL" => Ok(args
+            .iter()
+            .find(|a| !matches!(a.expr, BoundExpr::Literal(ScalarValue::Null)))
+            .or_else(|| args.first())
+            .map(|a| a.data_type.clone())
+            .unwrap_or(DataType::Text)),
         "UPPER" | "LOWER" | "SUBSTR" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE"
         | "CONCAT" | "LEFT" | "RIGHT" | "STRING_AGG" | "VERSION" | "CURRENT_USER" => {
             Ok(DataType::Text)
@@ -3312,6 +3346,16 @@ fn infer_expr_name(expr: &Expr, idx: usize) -> (Option<String>, String) {
         Expr::FuncCall(c) => (None, c.name.to_ascii_lowercase()),
         Expr::Window(w) => (None, w.func.name.to_ascii_lowercase()),
         _ => (None, format!("col_{}", idx + 1)),
+    }
+}
+
+fn literal_int_rank(v: &ScalarValue) -> Option<u8> {
+    match v {
+        ScalarValue::Int8(_) => Some(1),
+        ScalarValue::Int16(_) => Some(2),
+        ScalarValue::Int32(_) => Some(3),
+        ScalarValue::Int64(_) => Some(4),
+        _ => None,
     }
 }
 
@@ -3364,24 +3408,72 @@ fn fold_constants(typed: TypedExpr) -> TypedExpr {
                     };
                 }
             }
-            // Fold pure numeric literal ops
-            if let (BoundExpr::Literal(lv), BoundExpr::Literal(rv)) = (&l.expr, &r.expr)
-                && let (Some(a), Some(b)) = (lv.as_i64(), rv.as_i64())
-            {
-                let folded = match op {
-                    BinaryOperator::Add => a.checked_add(b).map(ScalarValue::Int64),
-                    BinaryOperator::Sub => a.checked_sub(b).map(ScalarValue::Int64),
-                    BinaryOperator::Mul => a.checked_mul(b).map(ScalarValue::Int64),
-                    BinaryOperator::Div if b != 0 => a.checked_div(b).map(ScalarValue::Int64),
-                    BinaryOperator::Mod if b != 0 => a.checked_rem(b).map(ScalarValue::Int64),
-                    _ => None,
-                };
-                if let Some(val) = folded {
-                    return TypedExpr {
-                        expr: BoundExpr::Literal(val),
-                        data_type: DataType::Int64,
-                        nullable: false,
+            // Fold pure numeric literal ops (preserving exact integer width and decimal exactness;
+            // overflowing or div-by-zero ops are intentionally left unfolded so runtime raises 22003/22012).
+            if let (BoundExpr::Literal(lv), BoundExpr::Literal(rv)) = (&l.expr, &r.expr) {
+                if let (Some(lr), Some(rr)) = (literal_int_rank(lv), literal_int_rank(rv)) {
+                    let rank = lr.max(rr);
+                    let a = lv.as_i64().unwrap();
+                    let b = rv.as_i64().unwrap();
+                    let raw = match op {
+                        BinaryOperator::Add => a.checked_add(b),
+                        BinaryOperator::Sub => a.checked_sub(b),
+                        BinaryOperator::Mul => a.checked_mul(b),
+                        BinaryOperator::Div if b != 0 => a.checked_div(b),
+                        BinaryOperator::Mod if b != 0 => a.checked_rem(b),
+                        _ => None,
                     };
+                    if let Some(res) = raw {
+                        let wrapped = match rank {
+                            1 => i8::try_from(res)
+                                .ok()
+                                .map(|v| (ScalarValue::Int8(v), DataType::Int8)),
+                            2 => i16::try_from(res)
+                                .ok()
+                                .map(|v| (ScalarValue::Int16(v), DataType::Int16)),
+                            3 => i32::try_from(res)
+                                .ok()
+                                .map(|v| (ScalarValue::Int32(v), DataType::Int32)),
+                            _ => Some((ScalarValue::Int64(res), DataType::Int64)),
+                        };
+                        if let Some((val, dt)) = wrapped {
+                            return TypedExpr {
+                                expr: BoundExpr::Literal(val),
+                                data_type: dt,
+                                nullable: false,
+                            };
+                        }
+                    }
+                } else {
+                    let any_float = matches!(
+                        (lv, rv),
+                        (ScalarValue::Float32(_) | ScalarValue::Float64(_), _)
+                            | (_, ScalarValue::Float32(_) | ScalarValue::Float64(_))
+                    );
+                    let any_decimal = matches!(
+                        (lv, rv),
+                        (ScalarValue::Decimal(_, _), _) | (_, ScalarValue::Decimal(_, _))
+                    );
+                    if any_decimal
+                        && !any_float
+                        && let (Some((m1, s1)), Some((m2, s2))) = (lv.as_decimal(), rv.as_decimal())
+                    {
+                        let folded = match op {
+                            BinaryOperator::Add => crate::types::decimal_add(m1, s1, m2, s2).ok(),
+                            BinaryOperator::Sub => crate::types::decimal_sub(m1, s1, m2, s2).ok(),
+                            BinaryOperator::Mul => crate::types::decimal_mul(m1, s1, m2, s2).ok(),
+                            BinaryOperator::Div => crate::types::decimal_div(m1, s1, m2, s2).ok(),
+                            BinaryOperator::Mod => crate::types::decimal_rem(m1, s1, m2, s2).ok(),
+                            _ => None,
+                        };
+                        if let Some((m, s)) = folded {
+                            return TypedExpr {
+                                expr: BoundExpr::Literal(ScalarValue::Decimal(m, s)),
+                                data_type: DataType::Decimal(0, 0),
+                                nullable: false,
+                            };
+                        }
+                    }
                 }
             }
             TypedExpr {
@@ -3402,6 +3494,33 @@ fn fold_constants(typed: TypedExpr) -> TypedExpr {
             });
             if let BoundExpr::Literal(v) = &inner.expr {
                 match (op, v) {
+                    (UnaryOperator::Minus, ScalarValue::Int8(n)) => {
+                        if let Some(neg) = n.checked_neg() {
+                            return TypedExpr {
+                                expr: BoundExpr::Literal(ScalarValue::Int8(neg)),
+                                data_type: DataType::Int8,
+                                nullable: false,
+                            };
+                        }
+                    }
+                    (UnaryOperator::Minus, ScalarValue::Int16(n)) => {
+                        if let Some(neg) = n.checked_neg() {
+                            return TypedExpr {
+                                expr: BoundExpr::Literal(ScalarValue::Int16(neg)),
+                                data_type: DataType::Int16,
+                                nullable: false,
+                            };
+                        }
+                    }
+                    (UnaryOperator::Minus, ScalarValue::Int32(n)) => {
+                        if let Some(neg) = n.checked_neg() {
+                            return TypedExpr {
+                                expr: BoundExpr::Literal(ScalarValue::Int32(neg)),
+                                data_type: DataType::Int32,
+                                nullable: false,
+                            };
+                        }
+                    }
                     (UnaryOperator::Minus, ScalarValue::Int64(n)) => {
                         if let Some(neg) = n.checked_neg() {
                             return TypedExpr {
@@ -3411,12 +3530,28 @@ fn fold_constants(typed: TypedExpr) -> TypedExpr {
                             };
                         }
                     }
+                    (UnaryOperator::Minus, ScalarValue::Float32(f)) => {
+                        return TypedExpr {
+                            expr: BoundExpr::Literal(ScalarValue::Float32(-f)),
+                            data_type: DataType::Float32,
+                            nullable: false,
+                        };
+                    }
                     (UnaryOperator::Minus, ScalarValue::Float64(f)) => {
                         return TypedExpr {
                             expr: BoundExpr::Literal(ScalarValue::Float64(-f)),
                             data_type: DataType::Float64,
                             nullable: false,
                         };
+                    }
+                    (UnaryOperator::Minus, ScalarValue::Decimal(m, s)) => {
+                        if let Some(neg) = m.checked_neg() {
+                            return TypedExpr {
+                                expr: BoundExpr::Literal(ScalarValue::Decimal(neg, *s)),
+                                data_type: DataType::Decimal(0, 0),
+                                nullable: false,
+                            };
+                        }
                     }
                     (UnaryOperator::Not, ScalarValue::Bool(b)) => {
                         return TypedExpr {
@@ -5394,6 +5529,403 @@ fn explain_plan(plan: &PhysicalPlan, depth: usize, out: &mut String) {
             explain_plan(left, depth + 1, out);
             explain_plan(right, depth + 1, out);
         }
+    }
+}
+
+/// Infer 1-indexed PostgreSQL `$1`, `$2`, ... parameter data types from the SQL AST and catalog.
+/// Used by the Extended Query Protocol (`Parse` / `Describe` / `Bind`) so clients such as
+/// `psycopg3`, `tokio-postgres`, and `pgx` receive accurate parameter OIDs and avoid
+/// mis-coercing text values like `'007'` into integers.
+pub fn infer_param_types(stmt: &Statement, catalog: &Catalog) -> Vec<Option<DataType>> {
+    let mut out: Vec<Option<DataType>> = Vec::new();
+    infer_stmt_params(stmt, catalog, &mut out);
+    out
+}
+
+fn record_param_type(out: &mut Vec<Option<DataType>>, idx: usize, expected: Option<&DataType>) {
+    if idx == 0 {
+        return;
+    }
+    if out.len() < idx {
+        out.resize(idx, None);
+    }
+    if out[idx - 1].is_none()
+        && let Some(dt) = expected
+    {
+        out[idx - 1] = Some(dt.clone());
+    }
+}
+
+fn infer_stmt_params(stmt: &Statement, catalog: &Catalog, out: &mut Vec<Option<DataType>>) {
+    match stmt {
+        Statement::Explain(ex) => infer_stmt_params(&ex.statement, catalog, out),
+        Statement::Select(sel) => infer_select_params(sel, catalog, &[], out),
+        Statement::Insert(ins) => {
+            let (schema, name) = ins.table.schema_and_name();
+            let table = catalog.lookup_table(&schema, &name);
+            let mut scope: Vec<(String, Vec<(String, DataType)>)> = Vec::new();
+            let mut target_types: Vec<Option<DataType>> = Vec::new();
+            if let Some(t) = table {
+                let cols: Vec<(String, DataType)> = t
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
+                    .collect();
+                scope.push((t.name.clone(), cols.clone()));
+                scope.push(("excluded".to_string(), cols));
+                if ins.columns.is_empty() {
+                    target_types = t
+                        .columns
+                        .iter()
+                        .map(|c| Some(c.data_type.clone()))
+                        .collect();
+                } else {
+                    for col_name in &ins.columns {
+                        let dt = t
+                            .columns
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                            .map(|c| c.data_type.clone());
+                        target_types.push(dt);
+                    }
+                }
+            }
+            match &ins.source {
+                InsertSource::Values(rows) => {
+                    for row in rows {
+                        for (i, expr) in row.iter().enumerate() {
+                            let expected = target_types.get(i).and_then(|t| t.as_ref());
+                            infer_expr_params(expr, catalog, &scope, expected, out);
+                        }
+                    }
+                }
+                InsertSource::Select(sel) => infer_select_params(sel, catalog, &scope, out),
+            }
+            if let Some(OnConflictAction::DoUpdate(assignments)) = &ins.on_conflict {
+                for a in assignments {
+                    let expected = table.and_then(|t| {
+                        t.columns
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(&a.column))
+                            .map(|c| c.data_type.clone())
+                    });
+                    infer_expr_params(&a.value, catalog, &scope, expected.as_ref(), out);
+                }
+            }
+            for item in &ins.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    infer_expr_params(expr, catalog, &scope, None, out);
+                }
+            }
+        }
+        Statement::Update(upd) => {
+            let (schema, name) = upd.table.schema_and_name();
+            let table = catalog.lookup_table(&schema, &name);
+            let mut scope: Vec<(String, Vec<(String, DataType)>)> = Vec::new();
+            if let Some(t) = table {
+                let cols: Vec<(String, DataType)> = t
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
+                    .collect();
+                let alias = upd.alias.clone().unwrap_or_else(|| t.name.clone());
+                scope.push((alias, cols));
+            }
+            for a in &upd.assignments {
+                let expected = table.and_then(|t| {
+                    t.columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(&a.column))
+                        .map(|c| c.data_type.clone())
+                });
+                infer_expr_params(&a.value, catalog, &scope, expected.as_ref(), out);
+            }
+            if let Some(w) = &upd.where_clause {
+                infer_expr_params(&w.predicate, catalog, &scope, Some(&DataType::Bool), out);
+            }
+            for item in &upd.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    infer_expr_params(expr, catalog, &scope, None, out);
+                }
+            }
+        }
+        Statement::Delete(del) => {
+            let (schema, name) = del.table.schema_and_name();
+            let mut scope: Vec<(String, Vec<(String, DataType)>)> = Vec::new();
+            if let Some(t) = catalog.lookup_table(&schema, &name) {
+                let cols: Vec<(String, DataType)> = t
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
+                    .collect();
+                let alias = del.alias.clone().unwrap_or_else(|| t.name.clone());
+                scope.push((alias, cols));
+            }
+            if let Some(w) = &del.where_clause {
+                infer_expr_params(&w.predicate, catalog, &scope, Some(&DataType::Bool), out);
+            }
+            for item in &del.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    infer_expr_params(expr, catalog, &scope, None, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_factor_scope(
+    factor: &TableFactor,
+    catalog: &Catalog,
+    outer_scope: &[(String, Vec<(String, DataType)>)],
+    scope: &mut Vec<(String, Vec<(String, DataType)>)>,
+    out: &mut Vec<Option<DataType>>,
+) {
+    match factor {
+        TableFactor::Table { name, alias } => {
+            let (schema, tname) = name.schema_and_name();
+            if let Some(t) = catalog.lookup_table(&schema, &tname) {
+                let cols: Vec<(String, DataType)> = t
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
+                    .collect();
+                let key = alias.clone().unwrap_or_else(|| t.name.clone());
+                scope.push((key, cols));
+            }
+        }
+        TableFactor::Derived { query, .. } => {
+            infer_select_params(query, catalog, outer_scope, out);
+        }
+    }
+}
+
+fn infer_select_params(
+    sel: &SelectStmt,
+    catalog: &Catalog,
+    outer_scope: &[(String, Vec<(String, DataType)>)],
+    out: &mut Vec<Option<DataType>>,
+) {
+    for cte in &sel.with {
+        infer_select_params(&cte.query, catalog, outer_scope, out);
+    }
+    let mut scope: Vec<(String, Vec<(String, DataType)>)> = Vec::new();
+    if let Some(from) = &sel.from {
+        collect_factor_scope(&from.base, catalog, outer_scope, &mut scope, out);
+        for j in &from.joins {
+            collect_factor_scope(&j.table, catalog, outer_scope, &mut scope, out);
+        }
+    }
+    scope.extend(outer_scope.iter().cloned());
+    if let Some(from) = &sel.from {
+        for j in &from.joins {
+            if let Some(cond) = &j.condition {
+                infer_expr_params(cond, catalog, &scope, Some(&DataType::Bool), out);
+            }
+        }
+    }
+    if let Some(w) = &sel.where_clause {
+        infer_expr_params(&w.predicate, catalog, &scope, Some(&DataType::Bool), out);
+    }
+    if let Some(gb) = &sel.group_by {
+        for e in &gb.expressions {
+            infer_expr_params(e, catalog, &scope, None, out);
+        }
+    }
+    if let Some(h) = &sel.having {
+        infer_expr_params(&h.predicate, catalog, &scope, Some(&DataType::Bool), out);
+    }
+    for item in &sel.projection {
+        if let SelectItem::Expr { expr, .. } = item {
+            infer_expr_params(expr, catalog, &scope, None, out);
+        }
+    }
+    if let Some(ob) = &sel.order_by {
+        for item in &ob.items {
+            infer_expr_params(&item.expr, catalog, &scope, None, out);
+        }
+    }
+    if let Some(set_op) = &sel.set_op {
+        infer_select_params(&set_op.right, catalog, outer_scope, out);
+    }
+}
+
+fn guess_expr_type(expr: &Expr, scope: &[(String, Vec<(String, DataType)>)]) -> Option<DataType> {
+    match expr {
+        Expr::Literal(lit) => lit.value.data_type(),
+        Expr::Cast(c) => Some(c.data_type.clone()),
+        Expr::ColumnRef(cr) => {
+            if cr.parts.len() == 1 {
+                let col_name = &cr.parts[0];
+                for (_, cols) in scope {
+                    if let Some((_, dt)) =
+                        cols.iter().find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                    {
+                        return Some(dt.clone());
+                    }
+                }
+                None
+            } else if cr.parts.len() >= 2 {
+                let tbl = &cr.parts[cr.parts.len() - 2];
+                let col_name = &cr.parts[cr.parts.len() - 1];
+                for (tname, cols) in scope {
+                    if tname.eq_ignore_ascii_case(tbl)
+                        && let Some((_, dt)) =
+                            cols.iter().find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                    {
+                        return Some(dt.clone());
+                    }
+                }
+                None
+            } else {
+                None
+            }
+        }
+        Expr::Unary(u) => match u.op {
+            UnaryOperator::Not => Some(DataType::Bool),
+            UnaryOperator::Plus | UnaryOperator::Minus => guess_expr_type(&u.expr, scope),
+        },
+        Expr::Binary(b) => match b.op {
+            BinaryOperator::Add
+            | BinaryOperator::Sub
+            | BinaryOperator::Mul
+            | BinaryOperator::Div
+            | BinaryOperator::Mod => {
+                let l = guess_expr_type(&b.left, scope);
+                let r = guess_expr_type(&b.right, scope);
+                match (l, r) {
+                    (Some(lt), Some(rt)) => Some(DataType::promote_numeric(&lt, &rt)),
+                    (Some(t), None) | (None, Some(t)) => Some(t),
+                    (None, None) => None,
+                }
+            }
+            BinaryOperator::Concat => Some(DataType::Text),
+            BinaryOperator::L2Distance | BinaryOperator::CosineDistance => Some(DataType::Float64),
+            _ => Some(DataType::Bool),
+        },
+        _ => None,
+    }
+}
+
+fn infer_expr_params(
+    expr: &Expr,
+    catalog: &Catalog,
+    scope: &[(String, Vec<(String, DataType)>)],
+    expected: Option<&DataType>,
+    out: &mut Vec<Option<DataType>>,
+) {
+    match expr {
+        Expr::Parameter(idx) => record_param_type(out, *idx, expected),
+        Expr::Cast(c) => infer_expr_params(&c.expr, catalog, scope, Some(&c.data_type), out),
+        Expr::Unary(u) => {
+            let exp = match u.op {
+                UnaryOperator::Not => Some(&DataType::Bool),
+                UnaryOperator::Plus | UnaryOperator::Minus => expected,
+            };
+            infer_expr_params(&u.expr, catalog, scope, exp, out);
+        }
+        Expr::Binary(b) => match b.op {
+            BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::Lte
+            | BinaryOperator::Gt
+            | BinaryOperator::Gte
+            | BinaryOperator::Add
+            | BinaryOperator::Sub
+            | BinaryOperator::Mul
+            | BinaryOperator::Div
+            | BinaryOperator::Mod
+            | BinaryOperator::L2Distance
+            | BinaryOperator::CosineDistance => {
+                let lt = guess_expr_type(&b.left, scope);
+                let rt = guess_expr_type(&b.right, scope);
+                infer_expr_params(&b.left, catalog, scope, rt.as_ref().or(expected), out);
+                infer_expr_params(&b.right, catalog, scope, lt.as_ref().or(expected), out);
+            }
+            BinaryOperator::Like | BinaryOperator::ILike | BinaryOperator::Concat => {
+                infer_expr_params(&b.left, catalog, scope, Some(&DataType::Text), out);
+                infer_expr_params(&b.right, catalog, scope, Some(&DataType::Text), out);
+            }
+            BinaryOperator::And | BinaryOperator::Or => {
+                infer_expr_params(&b.left, catalog, scope, Some(&DataType::Bool), out);
+                infer_expr_params(&b.right, catalog, scope, Some(&DataType::Bool), out);
+            }
+            BinaryOperator::Is | BinaryOperator::IsNot => {
+                infer_expr_params(&b.left, catalog, scope, None, out);
+                infer_expr_params(&b.right, catalog, scope, None, out);
+            }
+        },
+        Expr::Between(b) => {
+            let t = guess_expr_type(&b.expr, scope);
+            infer_expr_params(&b.expr, catalog, scope, None, out);
+            infer_expr_params(&b.low, catalog, scope, t.as_ref(), out);
+            infer_expr_params(&b.high, catalog, scope, t.as_ref(), out);
+        }
+        Expr::InList(il) => {
+            let t = guess_expr_type(&il.expr, scope);
+            infer_expr_params(&il.expr, catalog, scope, None, out);
+            match &il.source {
+                InListSource::ExprList(list) => {
+                    for item in list {
+                        infer_expr_params(item, catalog, scope, t.as_ref(), out);
+                    }
+                }
+                InListSource::Subquery(sub) => infer_select_params(sub, catalog, scope, out),
+            }
+        }
+        Expr::Case(c) => {
+            let op_t = c.operand.as_ref().and_then(|e| guess_expr_type(e, scope));
+            if let Some(op) = &c.operand {
+                infer_expr_params(op, catalog, scope, None, out);
+            }
+            for (when_expr, then_expr) in &c.when_clauses {
+                let w_exp = op_t.as_ref().or(Some(&DataType::Bool));
+                infer_expr_params(when_expr, catalog, scope, w_exp, out);
+                infer_expr_params(then_expr, catalog, scope, expected, out);
+            }
+            if let Some(el) = &c.else_clause {
+                infer_expr_params(el, catalog, scope, expected, out);
+            }
+        }
+        Expr::FuncCall(f) => {
+            let upper = f.name.to_ascii_uppercase();
+            match upper.as_str() {
+                "COALESCE" | "IFNULL" | "NULLIF" => {
+                    let inferred = expected
+                        .cloned()
+                        .or_else(|| f.args.iter().find_map(|a| guess_expr_type(a, scope)));
+                    for a in &f.args {
+                        infer_expr_params(a, catalog, scope, inferred.as_ref(), out);
+                    }
+                }
+                "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "LENGTH" | "CHAR_LENGTH"
+                | "CONCAT" | "REPLACE" => {
+                    for a in &f.args {
+                        infer_expr_params(a, catalog, scope, Some(&DataType::Text), out);
+                    }
+                }
+                _ => {
+                    for a in &f.args {
+                        infer_expr_params(a, catalog, scope, None, out);
+                    }
+                }
+            }
+        }
+        Expr::Window(w) => {
+            for a in &w.func.args {
+                infer_expr_params(a, catalog, scope, None, out);
+            }
+            for p in &w.over.partition_by {
+                infer_expr_params(p, catalog, scope, None, out);
+            }
+            for o in &w.over.order_by {
+                infer_expr_params(&o.expr, catalog, scope, None, out);
+            }
+        }
+        Expr::Subquery(sq) => infer_select_params(&sq.query, catalog, scope, out),
+        Expr::Exists(ex) => infer_select_params(&ex.query, catalog, scope, out),
+        Expr::ColumnRef(_) | Expr::Literal(_) | Expr::Wildcard | Expr::Default => {}
     }
 }
 

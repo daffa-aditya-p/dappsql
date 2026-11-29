@@ -373,6 +373,21 @@ fn decode_single_into_col(
             valid.push(true);
             Ok(4)
         }
+        (
+            DataType::Decimal(_, _),
+            ColumnVector::Decimal {
+                mantissas,
+                scales,
+                valid,
+            },
+        ) => {
+            check_len(slice, 17)?;
+            let m = i128::from_le_bytes(slice[0..16].try_into().unwrap());
+            mantissas.push(m);
+            scales.push(slice[16]);
+            valid.push(true);
+            Ok(17)
+        }
         (DataType::Bool, ColumnVector::Bool { values, valid }) => {
             check_len(slice, 1)?;
             values.push(slice[0] != 0);
@@ -442,6 +457,10 @@ fn encode_value(column: &ColumnSchema, value: &ScalarValue, out: &mut Vec<u8>) -
         }
         (DataType::Float64, ScalarValue::Float64(v)) => {
             out.extend_from_slice(&v.to_bits().to_le_bytes())
+        }
+        (DataType::Decimal(_, _), ScalarValue::Decimal(m, s)) => {
+            out.extend_from_slice(&m.to_le_bytes());
+            out.push(*s);
         }
         (DataType::Bool, ScalarValue::Bool(v)) => out.push(u8::from(*v)),
         (DataType::Text, ScalarValue::Text(v)) => {
@@ -521,6 +540,10 @@ fn skip_value(data_type: &DataType, bytes: &[u8]) -> DqlResult<usize> {
             check_len(bytes, 16)?;
             Ok(16)
         }
+        DataType::Decimal(_, _) => {
+            check_len(bytes, 17)?;
+            Ok(17)
+        }
         DataType::Text | DataType::Bytes => {
             check_len(bytes, 4)?;
             let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
@@ -583,6 +606,11 @@ fn decode_value(data_type: &DataType, bytes: &[u8]) -> DqlResult<(ScalarValue, u
                 ]))),
                 8,
             ))
+        }
+        DataType::Decimal(_, _) => {
+            check_len(bytes, 17)?;
+            let m = i128::from_le_bytes(bytes[0..16].try_into().unwrap());
+            Ok((ScalarValue::Decimal(m, bytes[16]), 17))
         }
         DataType::Bool => {
             check_len(bytes, 1)?;

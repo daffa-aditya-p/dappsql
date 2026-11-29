@@ -37,10 +37,10 @@ fn sql_arithmetic_precedence_3vl_nulls_and_utf8() {
     assert_eq!(
         rows[0],
         vec![
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(5),
-            ScalarValue::Int64(2),
-            ScalarValue::Int64(20),
+            ScalarValue::Int32(10),
+            ScalarValue::Int32(5),
+            ScalarValue::Int32(2),
+            ScalarValue::Int32(20),
         ]
     );
 
@@ -70,7 +70,7 @@ fn sql_arithmetic_precedence_3vl_nulls_and_utf8() {
             ScalarValue::Bool(false),
             ScalarValue::Text("fallback".to_string()),
             ScalarValue::Null,
-            ScalarValue::Int64(5),
+            ScalarValue::Int32(5),
         ]
     );
 
@@ -201,7 +201,7 @@ fn joins_sorting_aggregates_ctes_subqueries_and_set_ops() {
         .unwrap();
     assert_eq!(
         union_rows,
-        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
+        vec![vec![ScalarValue::Int32(1)], vec![ScalarValue::Int32(2)]]
     );
 
     let except_rows = db
@@ -238,11 +238,12 @@ fn btree_index_scan_constraints_and_returning() {
         vec![vec![ScalarValue::Int32(1), ScalarValue::Float64(100.0)]]
     );
 
-    // Duplicate PK fails with ConstraintViolation
+    // Duplicate PK fails with UniqueViolation (23505)
     let err = db
         .execute_one("INSERT INTO accounts (id, email) VALUES (1, 'b@x.io');")
         .unwrap_err();
-    assert_eq!(err.error_code, ErrorCode::ConstraintViolation);
+    assert_eq!(err.error_code, ErrorCode::UniqueViolation);
+    assert_eq!(err.sqlstate(), "23505");
 
     // ON CONFLICT DO NOTHING skips duplicate cleanly
     let res = db
@@ -256,11 +257,12 @@ fn btree_index_scan_constraints_and_returning() {
         }
     );
 
-    // CHECK constraint rejects negative balance
+    // CHECK constraint rejects negative balance with CheckViolation (23514)
     let err = db
         .execute_one("INSERT INTO accounts (id, email, balance) VALUES (3, 'c@x.io', -5.0);")
         .unwrap_err();
-    assert_eq!(err.error_code, ErrorCode::ConstraintViolation);
+    assert_eq!(err.error_code, ErrorCode::CheckViolation);
+    assert_eq!(err.sqlstate(), "23514");
 
     // Populate more rows and verify CBO chooses real IndexScan on custom-named index!
     for i in 10..200 {
@@ -896,7 +898,8 @@ fn session_set_show_discard_and_indexed_dml_update() {
     let fk_err = s
         .execute("INSERT INTO children VALUES (12, 999, 10);")
         .unwrap_err();
-    assert_eq!(fk_err.error_code, ErrorCode::ConstraintViolation);
+    assert_eq!(fk_err.error_code, ErrorCode::ForeignKeyViolation);
+    assert_eq!(fk_err.sqlstate(), "23503");
 }
 
 #[test]

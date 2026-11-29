@@ -111,6 +111,7 @@ pub enum TokenKind {
     Keyword(Keyword),
     Identifier(String),
     Integer(i64),
+    Decimal(String),
     Float(f64),
     String(String),
     Parameter(usize),
@@ -460,7 +461,8 @@ impl<'a> Lexer<'a> {
     fn lex_number(&mut self) -> DqlResult<Token> {
         let location = self.location();
         let start = self.pos;
-        let mut is_float = false;
+        let mut has_dot = false;
+        let mut has_exp = false;
         while let Some(ch) = self.peek() {
             if ch.is_ascii_digit() {
                 self.bump_ascii();
@@ -470,7 +472,7 @@ impl<'a> Lexer<'a> {
         }
         // Only consume '.' as decimal point if followed by an ASCII digit.
         if self.peek() == Some(b'.') && self.peek_n(1).is_some_and(|c| c.is_ascii_digit()) {
-            is_float = true;
+            has_dot = true;
             self.bump_ascii();
             while let Some(ch) = self.peek() {
                 if ch.is_ascii_digit() {
@@ -487,7 +489,7 @@ impl<'a> Lexer<'a> {
                 || (matches!(next1, Some(b'+' | b'-'))
                     && self.peek_n(2).is_some_and(|c| c.is_ascii_digit()));
             if valid_exp {
-                is_float = true;
+                has_exp = true;
                 self.bump_ascii();
                 if matches!(self.peek(), Some(b'+' | b'-')) {
                     self.bump_ascii();
@@ -502,7 +504,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let text = &self.src[start..self.pos];
-        if is_float {
+        if has_exp {
             let value = text.parse::<f64>().map_err(|_| {
                 dql_err!(
                     ErrorCode::LexError,
@@ -515,17 +517,19 @@ impl<'a> Lexer<'a> {
                 kind: TokenKind::Float(value),
                 location,
             })
-        } else {
-            let value = text.parse::<i64>().map_err(|_| {
-                dql_err!(
-                    ErrorCode::LexError,
-                    "lexer::number",
-                    "invalid integer literal '{}'",
-                    text
-                )
-            })?;
+        } else if has_dot {
+            Ok(Token {
+                kind: TokenKind::Decimal(text.to_string()),
+                location,
+            })
+        } else if let Ok(value) = text.parse::<i64>() {
             Ok(Token {
                 kind: TokenKind::Integer(value),
+                location,
+            })
+        } else {
+            Ok(Token {
+                kind: TokenKind::Decimal(text.to_string()),
                 location,
             })
         }
