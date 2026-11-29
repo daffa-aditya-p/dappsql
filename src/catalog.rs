@@ -9,11 +9,12 @@ use crate::{
     checksum::{FxHashMap, crc32c},
     dql_err,
     error::{DqlResult, ErrorCode},
-    sql::ast::{AlterTableAction, Expr},
+    sql::ast::{AlterTableAction, Expr, ForeignKeyAction},
     types::{DataType, ScalarValue},
 };
 
-const CATALOG_MAGIC: u32 = 0xDACA_0002;
+const CATALOG_MAGIC_V1: u32 = 0xDACA_0002;
+const CATALOG_MAGIC_V2: u32 = 0xDACA_0003;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnSchema {
@@ -25,6 +26,7 @@ pub struct ColumnSchema {
     pub ordinal_pos: u16,
     pub is_primary_key: bool,
     pub is_unique: bool,
+    pub is_serial: bool,
     pub check_expr: Option<Expr>,
 }
 
@@ -49,6 +51,45 @@ pub struct ForeignKeySchema {
     pub column_ids: Vec<u32>,
     pub ref_table_id: u32,
     pub ref_column_ids: Vec<u32>,
+    pub on_delete: ForeignKeyAction,
+    pub on_update: ForeignKeyAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequenceSchema {
+    pub name: String,
+    pub current_value: i64,
+    pub is_called: bool,
+    pub increment: i64,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub owned_by_table_id: u32,
+    pub owned_by_column_id: u32,
+}
+
+impl SequenceSchema {
+    pub fn for_serial_column(
+        name: String,
+        table_id: u32,
+        column_id: u32,
+        data_type: &DataType,
+    ) -> Self {
+        let max_value = match data_type {
+            DataType::Int16 => i16::MAX as i64,
+            DataType::Int32 => i32::MAX as i64,
+            _ => i64::MAX,
+        };
+        Self {
+            name: name.to_ascii_lowercase(),
+            current_value: 1,
+            is_called: false,
+            increment: 1,
+            min_value: 1,
+            max_value,
+            owned_by_table_id: table_id,
+            owned_by_column_id: column_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +107,8 @@ pub struct TableSchema {
     /// Table-level primary key column IDs (supports composite primary keys).
     pub primary_key_columns: Vec<u32>,
     pub foreign_keys: Vec<ForeignKeySchema>,
+    /// Table-level CHECK constraints (persisted in Catalog v2).
+    pub check_constraints: Vec<Expr>,
     pub stats: TableStats,
 }
 
@@ -102,6 +145,7 @@ pub struct Catalog {
     tables_by_name: BTreeMap<(String, String), TableSchema>,
     indexes_by_name: BTreeMap<String, IndexSchema>,
     tables_by_id: FxHashMap<u32, (String, String)>,
+    sequences: BTreeMap<String, SequenceSchema>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +159,7 @@ enum CatalogOp {
     DropIndex {
         name: String,
     },
+    CreateSequence(SequenceSchema),
     AlterTable {
         schema: String,
         table: String,
@@ -140,6 +185,7 @@ impl Catalog {
             tables_by_name: BTreeMap::new(),
             indexes_by_name: BTreeMap::new(),
             tables_by_id: FxHashMap::default(),
+            sequences: BTreeMap::new(),
         };
         for (schema, name, columns) in system_tables() {
             let _ = catalog.create_table_direct(schema, name, columns);
@@ -243,6 +289,131 @@ impl Catalog {
         }
     }
 
+    /// Return all `(child_table, foreign_key)` pairs whose `ref_table_id == parent_table_id`.
+    pub fn referencing_foreign_keys(
+        &self,
+        parent_table_id: u32,
+    ) -> Vec<(TableSchema, ForeignKeySchema)> {
+        let mut out = Vec::new();
+        for table in self.user_tables() {
+            for fk in &table.foreign_keys {
+                if fk.ref_table_id == parent_table_id {
+                    out.push((table.clone(), fk.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn lookup_sequence(&self, name: &str) -> Option<&SequenceSchema> {
+        self.sequences
+            .get(&name.to_ascii_lowercase())
+            .or_else(|| self.sequences.get(name))
+    }
+
+    pub fn nextval(&mut self, name: &str) -> DqlResult<i64> {
+        let key = name.to_ascii_lowercase();
+        let seq = self.sequences.get_mut(&key).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::NotFound,
+                "catalog::nextval",
+                "sequence '{}' does not exist",
+                name
+            )
+        })?;
+        let next = if !seq.is_called {
+            seq.is_called = true;
+            seq.current_value
+        } else {
+            seq.current_value
+                .checked_add(seq.increment)
+                .ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NumericOverflow,
+                        "catalog::nextval",
+                        "sequence '{}' overflow",
+                        name
+                    )
+                })?
+        };
+        if next > seq.max_value || next < seq.min_value {
+            return Err(dql_err!(
+                ErrorCode::NumericOverflow,
+                "catalog::nextval",
+                "nextval: reached maximum value of sequence '{}' ({})",
+                name,
+                seq.max_value
+            ));
+        }
+        seq.current_value = next;
+        Ok(next)
+    }
+
+    pub fn currval(&self, name: &str) -> DqlResult<i64> {
+        let seq = self.lookup_sequence(name).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::NotFound,
+                "catalog::currval",
+                "sequence '{}' does not exist",
+                name
+            )
+        })?;
+        if !seq.is_called {
+            return Err(dql_err!(
+                ErrorCode::ExecutionError,
+                "catalog::currval",
+                "currval of sequence '{}' is not yet defined",
+                name
+            ));
+        }
+        Ok(seq.current_value)
+    }
+
+    pub fn setval(&mut self, name: &str, value: i64, is_called: bool) -> DqlResult<i64> {
+        let key = name.to_ascii_lowercase();
+        let seq = self.sequences.get_mut(&key).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::NotFound,
+                "catalog::setval",
+                "sequence '{}' does not exist",
+                name
+            )
+        })?;
+        if value < seq.min_value || value > seq.max_value {
+            return Err(dql_err!(
+                ErrorCode::NumericOverflow,
+                "catalog::setval",
+                "setval: value {} is out of bounds for sequence '{}' ({}..={})",
+                value,
+                name,
+                seq.min_value,
+                seq.max_value
+            ));
+        }
+        seq.current_value = value;
+        seq.is_called = is_called;
+        Ok(value)
+    }
+
+    /// Advance any sequence owned by `(table_id, column_id)` so its next generated value is
+    /// strictly greater than `observed_val`. Called during crash recovery after replaying WAL.
+    pub fn advance_sequence_to_at_least(
+        &mut self,
+        table_id: u32,
+        column_id: u32,
+        observed_val: i64,
+    ) {
+        for seq in self.sequences.values_mut() {
+            if seq.owned_by_table_id == table_id
+                && seq.owned_by_column_id == column_id
+                && (!seq.is_called || observed_val >= seq.current_value)
+            {
+                seq.current_value = observed_val.clamp(seq.min_value, seq.max_value);
+                seq.is_called = true;
+            }
+        }
+    }
+
     /// Persist catalog atomically (write temp file -> fdatasync -> rename) with CRC32C checksum.
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> DqlResult<()> {
         let path = path.as_ref();
@@ -293,7 +464,7 @@ impl Catalog {
 
     fn encode_binary(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1024);
-        out.extend_from_slice(&CATALOG_MAGIC.to_le_bytes());
+        out.extend_from_slice(&CATALOG_MAGIC_V2.to_le_bytes());
         out.extend_from_slice(&self.next_table_id.to_le_bytes());
         out.extend_from_slice(&self.next_index_id.to_le_bytes());
 
@@ -315,6 +486,9 @@ impl Catalog {
                 out.extend_from_slice(&c.ordinal_pos.to_le_bytes());
                 out.push(u8::from(c.is_primary_key));
                 out.push(u8::from(c.is_unique));
+                out.push(u8::from(c.is_serial));
+                encode_opt_expr(c.default_value.as_ref(), &mut out);
+                encode_opt_expr(c.check_expr.as_ref(), &mut out);
             }
             out.extend_from_slice(&(t.pages.len() as u32).to_le_bytes());
             for &pid in &t.pages {
@@ -323,6 +497,24 @@ impl Catalog {
             out.extend_from_slice(&(t.primary_key_columns.len() as u32).to_le_bytes());
             for &cid in &t.primary_key_columns {
                 out.extend_from_slice(&cid.to_le_bytes());
+            }
+            out.extend_from_slice(&(t.foreign_keys.len() as u32).to_le_bytes());
+            for fk in &t.foreign_keys {
+                out.extend_from_slice(&(fk.column_ids.len() as u32).to_le_bytes());
+                for &cid in &fk.column_ids {
+                    out.extend_from_slice(&cid.to_le_bytes());
+                }
+                out.extend_from_slice(&fk.ref_table_id.to_le_bytes());
+                out.extend_from_slice(&(fk.ref_column_ids.len() as u32).to_le_bytes());
+                for &rcid in &fk.ref_column_ids {
+                    out.extend_from_slice(&rcid.to_le_bytes());
+                }
+                out.push(fk.on_delete.to_u8());
+                out.push(fk.on_update.to_u8());
+            }
+            out.extend_from_slice(&(t.check_constraints.len() as u32).to_le_bytes());
+            for expr in &t.check_constraints {
+                encode_str(&expr.to_sql(), &mut out);
             }
         }
 
@@ -339,6 +531,18 @@ impl Catalog {
             for &cid in &idx.column_ids {
                 out.extend_from_slice(&cid.to_le_bytes());
             }
+        }
+
+        out.extend_from_slice(&(self.sequences.len() as u32).to_le_bytes());
+        for seq in self.sequences.values() {
+            encode_str(&seq.name, &mut out);
+            out.extend_from_slice(&seq.current_value.to_le_bytes());
+            out.push(u8::from(seq.is_called));
+            out.extend_from_slice(&seq.increment.to_le_bytes());
+            out.extend_from_slice(&seq.min_value.to_le_bytes());
+            out.extend_from_slice(&seq.max_value.to_le_bytes());
+            out.extend_from_slice(&seq.owned_by_table_id.to_le_bytes());
+            out.extend_from_slice(&seq.owned_by_column_id.to_le_bytes());
         }
 
         let checksum = crc32c(&out);
@@ -366,14 +570,18 @@ impl Catalog {
         }
         let mut cursor = 0usize;
         let magic = read_u32(body, &mut cursor)?;
-        if magic != CATALOG_MAGIC {
-            return Err(dql_err!(
-                ErrorCode::CatalogError,
-                "catalog::decode",
-                "bad catalog magic 0x{:08x}",
-                magic
-            ));
-        }
+        let is_v2 = match magic {
+            CATALOG_MAGIC_V1 => false,
+            CATALOG_MAGIC_V2 => true,
+            _ => {
+                return Err(dql_err!(
+                    ErrorCode::CatalogError,
+                    "catalog::decode",
+                    "bad catalog magic 0x{:08x}",
+                    magic
+                ));
+            }
+        };
         let mut catalog = Self::bootstrap();
         let saved_next_table = read_u32(body, &mut cursor)?;
         let saved_next_index = read_u32(body, &mut cursor)?;
@@ -399,16 +607,25 @@ impl Catalog {
                 let ordinal_pos = read_u16(body, &mut cursor)?;
                 let is_primary_key = read_u8(body, &mut cursor)? != 0;
                 let is_unique = read_u8(body, &mut cursor)? != 0;
+                let (is_serial, default_value, check_expr) = if is_v2 {
+                    let serial = read_u8(body, &mut cursor)? != 0;
+                    let def = read_opt_expr(body, &mut cursor)?;
+                    let chk = read_opt_expr(body, &mut cursor)?;
+                    (serial, def, chk)
+                } else {
+                    (false, None, None)
+                };
                 columns.push(ColumnSchema {
                     column_id,
                     name: col_name,
                     data_type,
                     nullable,
-                    default_value: None,
+                    default_value,
                     ordinal_pos,
                     is_primary_key,
                     is_unique,
-                    check_expr: None,
+                    is_serial,
+                    check_expr,
                 });
             }
             let page_count = read_u32(body, &mut cursor)? as usize;
@@ -421,6 +638,43 @@ impl Catalog {
             for _ in 0..pk_count {
                 primary_key_columns.push(read_u32(body, &mut cursor)?);
             }
+            let (foreign_keys, check_constraints) = if is_v2 {
+                let fk_count = read_u32(body, &mut cursor)? as usize;
+                let mut fks = Vec::with_capacity(fk_count);
+                for _ in 0..fk_count {
+                    let cid_len = read_u32(body, &mut cursor)? as usize;
+                    let mut column_ids = Vec::with_capacity(cid_len);
+                    for _ in 0..cid_len {
+                        column_ids.push(read_u32(body, &mut cursor)?);
+                    }
+                    let ref_table_id = read_u32(body, &mut cursor)?;
+                    let rcid_len = read_u32(body, &mut cursor)? as usize;
+                    let mut ref_column_ids = Vec::with_capacity(rcid_len);
+                    for _ in 0..rcid_len {
+                        ref_column_ids.push(read_u32(body, &mut cursor)?);
+                    }
+                    let on_delete = ForeignKeyAction::from_u8(read_u8(body, &mut cursor)?)
+                        .unwrap_or(ForeignKeyAction::NoAction);
+                    let on_update = ForeignKeyAction::from_u8(read_u8(body, &mut cursor)?)
+                        .unwrap_or(ForeignKeyAction::NoAction);
+                    fks.push(ForeignKeySchema {
+                        column_ids,
+                        ref_table_id,
+                        ref_column_ids,
+                        on_delete,
+                        on_update,
+                    });
+                }
+                let chk_count = read_u32(body, &mut cursor)? as usize;
+                let mut checks = Vec::with_capacity(chk_count);
+                for _ in 0..chk_count {
+                    let sql = read_str(body, &mut cursor)?;
+                    checks.push(crate::sql::parser::parse_expr_str(&sql)?);
+                }
+                (fks, checks)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let stats = TableStats {
                 live_rows: row_count_estimate,
                 dead_rows: 0,
@@ -438,7 +692,8 @@ impl Catalog {
                 columns,
                 pages,
                 primary_key_columns,
-                foreign_keys: Vec::new(),
+                foreign_keys,
+                check_constraints,
                 stats,
             };
             catalog.apply(CatalogOp::CreateTable(table))?;
@@ -466,6 +721,30 @@ impl Catalog {
                 is_primary,
                 column_ids,
             }))?;
+        }
+
+        if is_v2 {
+            let seq_count = read_u32(body, &mut cursor)? as usize;
+            for _ in 0..seq_count {
+                let name = read_str(body, &mut cursor)?;
+                let current_value = read_i64(body, &mut cursor)?;
+                let is_called = read_u8(body, &mut cursor)? != 0;
+                let increment = read_i64(body, &mut cursor)?;
+                let min_value = read_i64(body, &mut cursor)?;
+                let max_value = read_i64(body, &mut cursor)?;
+                let owned_by_table_id = read_u32(body, &mut cursor)?;
+                let owned_by_column_id = read_u32(body, &mut cursor)?;
+                catalog.apply(CatalogOp::CreateSequence(SequenceSchema {
+                    name,
+                    current_value,
+                    is_called,
+                    increment,
+                    min_value,
+                    max_value,
+                    owned_by_table_id,
+                    owned_by_column_id,
+                }))?;
+            }
         }
         Ok(catalog)
     }
@@ -504,6 +783,8 @@ impl Catalog {
                 self.tables_by_id.remove(&removed.table_id);
                 self.indexes_by_name
                     .retain(|_, index| index.table_id != removed.table_id);
+                self.sequences
+                    .retain(|_, seq| seq.owned_by_table_id != removed.table_id);
                 Ok(())
             }
             CatalogOp::CreateIndex(mut index) => {
@@ -530,6 +811,11 @@ impl Catalog {
                         name
                     )
                 })?;
+                Ok(())
+            }
+            CatalogOp::CreateSequence(mut seq) => {
+                seq.name = seq.name.to_ascii_lowercase();
+                self.sequences.insert(seq.name.clone(), seq);
                 Ok(())
             }
             CatalogOp::AlterTable {
@@ -605,10 +891,17 @@ impl Catalog {
                             ordinal_pos,
                             is_primary_key: def.is_primary_key,
                             is_unique: def.is_unique,
+                            is_serial: def.is_serial,
                             check_expr: def.check_expr,
                         });
                     }
                     AlterTableAction::DropColumn(column_name) => {
+                        let table_id = schema_ref.table_id;
+                        let dropped_cid = schema_ref
+                            .columns
+                            .iter()
+                            .find(|col| col.name.eq_ignore_ascii_case(&column_name))
+                            .map(|col| col.column_id);
                         let original_len = schema_ref.columns.len();
                         schema_ref
                             .columns
@@ -623,6 +916,12 @@ impl Catalog {
                         }
                         for (idx, col) in schema_ref.columns.iter_mut().enumerate() {
                             col.ordinal_pos = idx as u16 + 1;
+                        }
+                        if let Some(cid) = dropped_cid {
+                            self.sequences.retain(|_, seq| {
+                                !(seq.owned_by_table_id == table_id
+                                    && seq.owned_by_column_id == cid)
+                            });
                         }
                     }
                     AlterTableAction::RenameColumn { old_name, new_name } => {
@@ -654,7 +953,9 @@ impl Catalog {
                     }
                     AlterTableAction::RenameTable(_) => unreachable!(),
                 }
-                schema_ref.schema_version += 1;
+                if let Some(schema_ref) = self.tables_by_name.get_mut(&key) {
+                    schema_ref.schema_version += 1;
+                }
                 Ok(())
             }
             CatalogOp::UpdateRowCount { table_id, delta } => {
@@ -689,6 +990,7 @@ impl Catalog {
             pages: Vec::new(),
             primary_key_columns: pk_cols,
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
             stats: TableStats::default(),
         }))?;
         Ok(table_id)
@@ -715,9 +1017,11 @@ impl CatalogTxn {
             columns,
             pk_cols,
             Vec::new(),
+            Vec::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_table_with_constraints(
         &mut self,
         catalog: &Catalog,
@@ -726,6 +1030,7 @@ impl CatalogTxn {
         columns: Vec<ColumnSchema>,
         primary_key_columns: Vec<u32>,
         foreign_keys: Vec<ForeignKeySchema>,
+        check_constraints: Vec<Expr>,
     ) -> DqlResult<u32> {
         if columns.is_empty() {
             return Err(dql_err!(
@@ -775,9 +1080,14 @@ impl CatalogTxn {
             pages: Vec::new(),
             primary_key_columns,
             foreign_keys,
+            check_constraints,
             stats: TableStats::default(),
         }));
         Ok(table_id)
+    }
+
+    pub fn create_sequence(&mut self, seq: SequenceSchema) {
+        self.staged.push(CatalogOp::CreateSequence(seq));
     }
 
     pub fn drop_table(&mut self, schema_name: &str, table_name: &str) {
@@ -875,6 +1185,26 @@ fn encode_str(s: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(s.as_bytes());
 }
 
+fn encode_opt_expr(expr: Option<&Expr>, out: &mut Vec<u8>) {
+    match expr {
+        Some(e) => {
+            out.push(1);
+            encode_str(&e.to_sql(), out);
+        }
+        None => out.push(0),
+    }
+}
+
+fn read_opt_expr(bytes: &[u8], cursor: &mut usize) -> DqlResult<Option<Expr>> {
+    let flag = read_u8(bytes, cursor)?;
+    if flag == 0 {
+        Ok(None)
+    } else {
+        let sql = read_str(bytes, cursor)?;
+        Ok(Some(crate::sql::parser::parse_expr_str(&sql)?))
+    }
+}
+
 fn read_u8(bytes: &[u8], cursor: &mut usize) -> DqlResult<u8> {
     if *cursor >= bytes.len() {
         return Err(dql_err!(
@@ -939,6 +1269,10 @@ fn read_u64(bytes: &[u8], cursor: &mut usize) -> DqlResult<u64> {
     ]);
     *cursor += 8;
     Ok(v)
+}
+
+fn read_i64(bytes: &[u8], cursor: &mut usize) -> DqlResult<i64> {
+    Ok(read_u64(bytes, cursor)? as i64)
 }
 
 fn read_str(bytes: &[u8], cursor: &mut usize) -> DqlResult<String> {
@@ -1010,6 +1344,7 @@ fn system_column(column_id: u32, name: &str, data_type: DataType, nullable: bool
         ordinal_pos: column_id as u16,
         is_primary_key: false,
         is_unique: false,
+        is_serial: false,
         check_expr: None,
     }
 }
@@ -1044,6 +1379,7 @@ mod tests {
                         ordinal_pos: 1,
                         is_primary_key: true,
                         is_unique: true,
+                        is_serial: false,
                         check_expr: None,
                     },
                     ColumnSchema {
@@ -1055,6 +1391,7 @@ mod tests {
                         ordinal_pos: 2,
                         is_primary_key: false,
                         is_unique: true,
+                        is_serial: false,
                         check_expr: None,
                     },
                 ],
@@ -1081,5 +1418,45 @@ mod tests {
         assert_eq!(indexes[0].name, "idx_custom_email");
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn catalog_v1_backward_compatibility() {
+        // Hand-craft a minimal v1 (0xDACA_0002) catalog binary with 1 table and 0 indexes.
+        let mut out = Vec::new();
+        out.extend_from_slice(&CATALOG_MAGIC_V1.to_le_bytes());
+        out.extend_from_slice(&5_u32.to_le_bytes()); // next_table_id
+        out.extend_from_slice(&2_u32.to_le_bytes()); // next_index_id
+        out.extend_from_slice(&1_u32.to_le_bytes()); // table_count
+        out.extend_from_slice(&4_u32.to_le_bytes()); // table_id
+        encode_str("public", &mut out);
+        encode_str("legacy", &mut out);
+        out.extend_from_slice(&100_u64.to_le_bytes()); // created_at
+        out.extend_from_slice(&10_u64.to_le_bytes()); // row_count_estimate
+        out.extend_from_slice(&1_u64.to_le_bytes()); // schema_version
+        out.extend_from_slice(&1_u32.to_le_bytes()); // col_count
+        out.extend_from_slice(&1_u32.to_le_bytes()); // column_id
+        encode_str("id", &mut out);
+        DataType::Int32.encode_into(&mut out);
+        out.push(0); // nullable = false
+        out.extend_from_slice(&1_u16.to_le_bytes()); // ordinal_pos
+        out.push(1); // is_primary_key
+        out.push(1); // is_unique
+        out.extend_from_slice(&1_u32.to_le_bytes()); // page_count
+        out.extend_from_slice(&7_u32.to_le_bytes()); // page_id = 7
+        out.extend_from_slice(&1_u32.to_le_bytes()); // pk_count
+        out.extend_from_slice(&1_u32.to_le_bytes()); // pk col_id
+        out.extend_from_slice(&0_u32.to_le_bytes()); // index_count
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+
+        let reloaded = Catalog::decode_binary(&out).unwrap();
+        let tbl = reloaded.lookup_table("public", "legacy").unwrap();
+        assert_eq!(tbl.table_id, 4);
+        assert_eq!(tbl.pages, vec![7]);
+        assert_eq!(tbl.columns.len(), 1);
+        assert!(tbl.columns[0].is_primary_key);
+        assert!(tbl.foreign_keys.is_empty());
+        assert!(tbl.check_constraints.is_empty());
     }
 }

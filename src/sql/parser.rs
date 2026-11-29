@@ -14,6 +14,16 @@ pub fn parse_sql(input: &str) -> DqlResult<Vec<Statement>> {
     Parser::new(tokens).parse_statements()
 }
 
+pub fn parse_expr_str(input: &str) -> DqlResult<Expr> {
+    let tokens = lex(input)?;
+    let mut parser = Parser::new(tokens);
+    let expr = parser.parse_expr()?;
+    if !parser.is_eof() {
+        return Err(parser.error("unexpected trailing tokens in expression"));
+    }
+    Ok(expr)
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -266,6 +276,11 @@ impl Parser {
                 let mut columns = Vec::new();
                 let mut constraints = Vec::new();
                 while !self.matches(TokenMatcher::RParen) {
+                    // Optional `CONSTRAINT <name>` prefix on table-level constraints.
+                    let named_constraint = self.eat_ident_ci("CONSTRAINT");
+                    if named_constraint {
+                        let _constraint_name = self.expect_identifier()?;
+                    }
                     if self.eat_keyword(Keyword::Primary) {
                         self.expect_keyword(Keyword::Key)?;
                         self.expect(TokenMatcher::LParen)?;
@@ -296,28 +311,19 @@ impl Parser {
                         } else {
                             Vec::new()
                         };
+                        let (on_delete, on_update) = self.parse_fk_actions()?;
                         constraints.push(TableConstraint::ForeignKey {
                             columns: cols,
                             ref_table,
                             ref_columns,
+                            on_delete,
+                            on_update,
                         });
+                    } else if named_constraint {
+                        return Err(self.error("expected table constraint after CONSTRAINT name"));
                     } else {
-                        let col = self.parse_column_def()?;
-                        if self.eat_keyword(Keyword::References) {
-                            let ref_table = self.parse_object_name()?;
-                            let ref_columns = if self.eat(TokenMatcher::LParen) {
-                                let rc = self.parse_identifier_list()?;
-                                self.expect(TokenMatcher::RParen)?;
-                                rc
-                            } else {
-                                Vec::new()
-                            };
-                            constraints.push(TableConstraint::ForeignKey {
-                                columns: vec![col.name.clone()],
-                                ref_table,
-                                ref_columns,
-                            });
-                        }
+                        let (col, inline_fks) = self.parse_column_def_with_fks()?;
+                        constraints.extend(inline_fks);
                         columns.push(col);
                     }
                     if self.matches(TokenMatcher::Comma) {
@@ -931,14 +937,20 @@ impl Parser {
     }
 
     fn parse_column_def(&mut self) -> DqlResult<ColumnDef> {
+        let (col, _) = self.parse_column_def_with_fks()?;
+        Ok(col)
+    }
+
+    fn parse_column_def_with_fks(&mut self) -> DqlResult<(ColumnDef, Vec<TableConstraint>)> {
         let location = self.current().location;
         let name = self.expect_identifier()?;
-        let data_type = self.parse_data_type()?;
-        let mut nullable = true;
+        let (data_type, is_serial) = self.parse_data_type_with_serial()?;
+        let mut nullable = !is_serial;
         let mut default_value = None;
         let mut is_primary_key = false;
         let mut is_unique = false;
         let mut check_expr = None;
+        let mut inline_fks = Vec::new();
         loop {
             if self.eat_keyword(Keyword::Not) {
                 self.expect_keyword(Keyword::Null)?;
@@ -958,24 +970,93 @@ impl Parser {
                 self.expect(TokenMatcher::LParen)?;
                 check_expr = Some(self.parse_expr()?);
                 self.expect(TokenMatcher::RParen)?;
+            } else if self.eat_keyword(Keyword::References) {
+                let ref_table = self.parse_object_name()?;
+                let ref_columns = if self.eat(TokenMatcher::LParen) {
+                    let rc = self.parse_identifier_list()?;
+                    self.expect(TokenMatcher::RParen)?;
+                    rc
+                } else {
+                    Vec::new()
+                };
+                let (on_delete, on_update) = self.parse_fk_actions()?;
+                inline_fks.push(TableConstraint::ForeignKey {
+                    columns: vec![name.clone()],
+                    ref_table,
+                    ref_columns,
+                    on_delete,
+                    on_update,
+                });
             } else {
                 break;
             }
         }
-        Ok(ColumnDef {
-            node_type: AstNodeType::ColumnDef,
-            location,
-            name,
-            data_type,
-            nullable,
-            default_value,
-            is_primary_key,
-            is_unique,
-            check_expr,
-        })
+        Ok((
+            ColumnDef {
+                node_type: AstNodeType::ColumnDef,
+                location,
+                name,
+                data_type,
+                nullable,
+                default_value,
+                is_primary_key,
+                is_unique,
+                is_serial,
+                check_expr,
+            },
+            inline_fks,
+        ))
+    }
+
+    fn parse_fk_actions(&mut self) -> DqlResult<(ForeignKeyAction, ForeignKeyAction)> {
+        let mut on_delete = ForeignKeyAction::NoAction;
+        let mut on_update = ForeignKeyAction::NoAction;
+        while self.eat_keyword(Keyword::On) {
+            if self.eat_keyword(Keyword::Delete) {
+                on_delete = self.parse_fk_action_kind()?;
+            } else if self.eat_keyword(Keyword::Update) {
+                on_update = self.parse_fk_action_kind()?;
+            } else {
+                return Err(self.error("expected DELETE or UPDATE after ON in foreign key"));
+            }
+        }
+        Ok((on_delete, on_update))
+    }
+
+    fn parse_fk_action_kind(&mut self) -> DqlResult<ForeignKeyAction> {
+        if self.eat_ident_ci("CASCADE") {
+            Ok(ForeignKeyAction::Cascade)
+        } else if self.eat_ident_ci("RESTRICT") {
+            Ok(ForeignKeyAction::Restrict)
+        } else if self.eat_keyword(Keyword::Set) {
+            self.expect_keyword(Keyword::Null)?;
+            Ok(ForeignKeyAction::SetNull)
+        } else if self.eat_ident_ci("NO") {
+            if !self.eat_ident_ci("ACTION") {
+                return Err(self.error("expected ACTION after NO in foreign key"));
+            }
+            Ok(ForeignKeyAction::NoAction)
+        } else {
+            Err(self.error("expected CASCADE, RESTRICT, SET NULL, or NO ACTION"))
+        }
+    }
+
+    fn eat_ident_ci(&mut self, expected: &str) -> bool {
+        if matches!(&self.current().kind, TokenKind::Identifier(s) if s.eq_ignore_ascii_case(expected))
+        {
+            self.advance();
+            true
+        } else {
+            false
+        }
     }
 
     fn parse_data_type(&mut self) -> DqlResult<DataType> {
+        let (dt, _) = self.parse_data_type_with_serial()?;
+        Ok(dt)
+    }
+
+    fn parse_data_type_with_serial(&mut self) -> DqlResult<(DataType, bool)> {
         let name = match self.current().kind.clone() {
             TokenKind::Identifier(value) => {
                 self.advance();
@@ -992,7 +1073,7 @@ impl Parser {
             self.expect(TokenMatcher::LParen)?;
             let dim = self.expect_usize()?;
             self.expect(TokenMatcher::RParen)?;
-            return Ok(DataType::Vector(dim));
+            return Ok((DataType::Vector(dim), false));
         }
         // Handle `DOUBLE PRECISION`
         if name.eq_ignore_ascii_case("DOUBLE") {
@@ -1000,7 +1081,7 @@ impl Parser {
             {
                 self.advance();
             }
-            return Ok(DataType::Float64);
+            return Ok((DataType::Float64, false));
         }
         // Handle optional length/precision modifiers like VARCHAR(255), NUMERIC(10, 2)
         if self.eat(TokenMatcher::LParen) {
@@ -1009,7 +1090,13 @@ impl Parser {
             }
             self.expect(TokenMatcher::RParen)?;
         }
-        DataType::parse(&name).ok_or_else(|| self.error("unsupported data type"))
+        let upper = name.to_ascii_uppercase();
+        let is_serial = matches!(
+            upper.as_str(),
+            "SERIAL" | "SERIAL4" | "BIGSERIAL" | "SERIAL8" | "SMALLSERIAL" | "SERIAL2"
+        );
+        let dt = DataType::parse(&name).ok_or_else(|| self.error("unsupported data type"))?;
+        Ok((dt, is_serial))
     }
 
     // -------------------------------------------------------------------------
@@ -1342,6 +1429,10 @@ impl Parser {
                     location: token.location,
                     value: ScalarValue::Null,
                 }))
+            }
+            TokenKind::Keyword(Keyword::Default) => {
+                self.advance();
+                Ok(Expr::Default)
             }
             TokenKind::Keyword(Keyword::Case) => self.parse_case_expr(),
             TokenKind::Keyword(Keyword::Cast) => self.parse_cast_expr(),

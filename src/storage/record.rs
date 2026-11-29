@@ -667,6 +667,7 @@ mod tests {
                 ordinal_pos: 1,
                 is_primary_key: true,
                 is_unique: true,
+                is_serial: false,
                 check_expr: None,
             },
             ColumnSchema {
@@ -678,6 +679,7 @@ mod tests {
                 ordinal_pos: 2,
                 is_primary_key: false,
                 is_unique: false,
+                is_serial: false,
                 check_expr: None,
             },
             ColumnSchema {
@@ -689,6 +691,7 @@ mod tests {
                 ordinal_pos: 3,
                 is_primary_key: false,
                 is_unique: false,
+                is_serial: false,
                 check_expr: None,
             },
         ])

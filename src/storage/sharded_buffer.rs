@@ -83,6 +83,8 @@ impl BufferShard {
     }
 }
 
+type WalFlushHook = Arc<dyn Fn(u64) -> DqlResult<()> + Send + Sync>;
+
 /// High-concurrency Sharded LRU-2 Buffer Pool.
 ///
 /// Key scalability properties (matching LeanStore / PostgreSQL partitioned buffer mappings):
@@ -90,16 +92,29 @@ impl BufferShard {
 /// - Resident page reads (`with_page`) take ONLY a shared `RwLock::read()` on the target shard and update
 ///   LRU-2 timestamps lock-free via `AtomicU64` — enabling linear multi-core read & parallel-scan scaling!
 /// - Backing `PageStore` performs lock-free positional `pread`/`pwrite` across distinct shards concurrently.
-#[derive(Debug)]
 pub struct ShardedBufferPool<S: PageStore> {
     shards: Vec<RwLock<BufferShard>>,
     shard_mask: usize,
     store: Arc<S>,
+    wal_flush: RwLock<Option<WalFlushHook>>,
     global_tick: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
     flushes: AtomicU64,
+}
+
+impl<S: PageStore + std::fmt::Debug> std::fmt::Debug for ShardedBufferPool<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardedBufferPool")
+            .field("shards", &self.shards.len())
+            .field("store", &self.store)
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .field("evictions", &self.evictions.load(Ordering::Relaxed))
+            .field("flushes", &self.flushes.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl<S: PageStore> ShardedBufferPool<S> {
@@ -113,12 +128,31 @@ impl<S: PageStore> ShardedBufferPool<S> {
             shards,
             shard_mask: num_shards - 1,
             store: Arc::new(store),
+            wal_flush: RwLock::new(None),
             global_tick: AtomicU64::new(1),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
         }
+    }
+
+    /// Install a WAL-before-data barrier invoked before persisting any dirty page whose `lsn > 0`.
+    pub fn set_wal_flush_hook(&self, hook: WalFlushHook) {
+        if let Ok(mut guard) = self.wal_flush.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    fn enforce_wal_before_data(&self, page_lsn: u64) -> DqlResult<()> {
+        if page_lsn == 0 {
+            return Ok(());
+        }
+        let hook = self.wal_flush.read().ok().and_then(|g| g.clone());
+        if let Some(f) = hook {
+            f(page_lsn)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -308,6 +342,7 @@ impl<S: PageStore> ShardedBufferPool<S> {
             })?;
             for frame in shard.frames.iter_mut().flatten() {
                 if frame.dirty {
+                    self.enforce_wal_before_data(frame.page.lsn())?;
                     let pid = frame.page_id;
                     let bytes = frame.page.as_persisted_bytes();
                     self.store.save(pid, bytes)?;
@@ -346,6 +381,7 @@ impl<S: PageStore> ShardedBufferPool<S> {
         if let Some(frame) = shard.frames[victim_idx].as_mut()
             && frame.dirty
         {
+            self.enforce_wal_before_data(frame.page.lsn())?;
             let pid = frame.page_id;
             let bytes = frame.page.as_persisted_bytes();
             self.store.save(pid, bytes)?;

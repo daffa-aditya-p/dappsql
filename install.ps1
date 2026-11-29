@@ -16,7 +16,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$MinRustMinor = 85
+$MinRustMinor = 88
 
 if ($env:DAPPSQL_FROM_SOURCE -eq "1") { $FromSource = $true }
 if ($env:DAPPSQL_UNINSTALL -eq "1") { $Uninstall = $true }

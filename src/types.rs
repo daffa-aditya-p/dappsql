@@ -25,9 +25,9 @@ impl DataType {
     pub fn parse(input: &str) -> Option<Self> {
         match input.to_ascii_uppercase().as_str() {
             "INT8" | "TINYINT" => Some(Self::Int8),
-            "INT16" | "SMALLINT" | "INT2" => Some(Self::Int16),
-            "INT32" | "INT" | "INTEGER" | "INT4" | "SERIAL" => Some(Self::Int32),
-            "INT64" | "BIGINT" | "BIGSERIAL" => Some(Self::Int64),
+            "INT16" | "SMALLINT" | "INT2" | "SMALLSERIAL" | "SERIAL2" => Some(Self::Int16),
+            "INT32" | "INT" | "INTEGER" | "INT4" | "SERIAL" | "SERIAL4" => Some(Self::Int32),
+            "INT64" | "BIGINT" | "BIGSERIAL" | "SERIAL8" => Some(Self::Int64),
             "FLOAT32" | "REAL" | "FLOAT4" | "FLOAT" => Some(Self::Float32),
             "FLOAT64" | "DOUBLE" | "FLOAT8" | "NUMERIC" | "DECIMAL" => Some(Self::Float64),
             "BOOL" | "BOOLEAN" => Some(Self::Bool),

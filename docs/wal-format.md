@@ -32,12 +32,13 @@ This document describes the Write-Ahead Log codec and 3-phase ARIES recovery imp
 | 7 | `Checkpoint` | Persists serialized Active Transaction Table (ATT) & Dirty Page Table (DPT) |
 | 8 | `Clr` | Compensation Log Record emitted during rollback / ARIES Undo |
 | 9 | `PageInit` | Logs newly allocated heap page creation |
+| 10 | `PageVacuum` | Logs physical slot removal & compaction by `VACUUM` (`redo_data` = little-endian `u16` slot IDs) |
 
 ## Group-Commit Durability Model
 
 - Non-commit DML records use `WalManager::append()` (asynchronous buffered queueing without per-row fsync stalls).
 - `COMMIT` and `CHECKPOINT` call `WalManager::append_and_flush()`, coalescing all queued records into a single write buffer followed by one `fdatasync()` (`sync_data()`) per batch.
-- `flushed_lsn` is updated atomically after each durable batch to uphold WAL-before-data invariants.
+- `flushed_lsn` is updated atomically after each durable batch, and `ShardedBufferPool` enforces a WAL-before-data barrier before evicting or flushing any dirty page whose `page.lsn() > flushed_lsn`.
 
 ## Torn-Write Safe 3-Phase ARIES Recovery & Persistent B+Trees
 

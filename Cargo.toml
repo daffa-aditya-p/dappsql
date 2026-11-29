@@ -1,7 +1,10 @@
 [package]
 name = "dappsql"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/daffa-aditya-p/dappsql"
 description = "High-performance ACID relational database engine in Rust with vectorized execution, MVCC, ARIES WAL, B+Tree indexes, and PostgreSQL wire protocol."
 
 [lib]

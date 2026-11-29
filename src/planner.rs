@@ -13,6 +13,11 @@ use crate::{
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundExpr {
     Column(usize),
+    /// Reference to a column in an enclosing query scope (`depth = 0` is the immediate parent query).
+    OuterColumn {
+        depth: usize,
+        col_idx: usize,
+    },
     Literal(ScalarValue),
     Binary {
         left: Box<BoundExpr>,
@@ -347,6 +352,7 @@ pub struct QueryPlanner<'a> {
     catalog: &'a Catalog,
     params: &'a [ScalarValue],
     ctes: Vec<(String, PhysicalPlan)>,
+    outer_scopes: Vec<Vec<OutputColumn>>,
 }
 
 impl<'a> QueryPlanner<'a> {
@@ -355,6 +361,7 @@ impl<'a> QueryPlanner<'a> {
             catalog,
             params: &[],
             ctes: Vec::new(),
+            outer_scopes: Vec::new(),
         }
     }
 
@@ -363,7 +370,19 @@ impl<'a> QueryPlanner<'a> {
             catalog,
             params,
             ctes: Vec::new(),
+            outer_scopes: Vec::new(),
         }
+    }
+
+    fn plan_subquery(
+        &mut self,
+        sub: &SelectStmt,
+        outer_schema: &[OutputColumn],
+    ) -> DqlResult<PhysicalPlan> {
+        self.outer_scopes.push(outer_schema.to_vec());
+        let res = self.plan_select(sub);
+        self.outer_scopes.pop();
+        res
     }
 
     pub fn plan_select(&mut self, select: &SelectStmt) -> DqlResult<PhysicalPlan> {
@@ -1439,8 +1458,10 @@ impl<'a> QueryPlanner<'a> {
                 for (ci, conj) in conjuncts.iter().enumerate() {
                     if let Some((ord, BinaryOperator::Eq, lit)) = extract_col_lit_cmp(&conj.expr) {
                         for (pos, &cid) in index.column_ids.iter().enumerate() {
-                            if table.column_by_id(cid).is_some_and(|(o, _)| o == ord)
-                                && let Ok(casted) = lit.cast_to(&table.columns[ord].data_type)
+                            if eq_values[pos].is_none()
+                                && table.column_by_id(cid).is_some_and(|(o, _)| o == ord)
+                                && let Some(casted) =
+                                    lossless_cast_for_index(&lit, &table.columns[ord].data_type)
                             {
                                 eq_values[pos] = Some(casted.to_key());
                                 used[ci] = true;
@@ -1467,40 +1488,42 @@ impl<'a> QueryPlanner<'a> {
                 continue;
             }
 
-            // Single-column index matching: Exact, IN-list, or Range/BETWEEN
+            // Single-column index matching: Exact, IN-list, or Range/BETWEEN.
+            // Track consumed conjuncts independently per candidate strategy so unchosen
+            // strategies' predicates are NEVER dropped from the residual filter.
             let mut low: Bound<CompositeKey> = Bound::Unbounded;
             let mut high: Bound<CompositeKey> = Bound::Unbounded;
-            let mut exact: Option<CompositeKey> = None;
-            let mut in_keys: Option<Vec<CompositeKey>> = None;
-            let mut used = vec![false; conjuncts.len()];
+            let mut range_used = vec![false; conjuncts.len()];
+            let mut exact: Option<(usize, CompositeKey)> = None;
+            let mut in_keys: Option<(usize, Vec<CompositeKey>)> = None;
 
             for (ci, conj) in conjuncts.iter().enumerate() {
                 if let Some((ord, op, lit)) = extract_col_lit_cmp(&conj.expr) {
                     if ord == col_ordinal
-                        && !lit.is_null()
-                        && let Ok(casted) = lit.cast_to(&col_schema.data_type)
+                        && let Some(casted) = lossless_cast_for_index(&lit, &col_schema.data_type)
                     {
                         let ck = CompositeKey::single(casted.to_key());
                         match op {
                             BinaryOperator::Eq => {
-                                exact = Some(ck);
-                                used[ci] = true;
+                                if exact.is_none() {
+                                    exact = Some((ci, ck));
+                                }
                             }
                             BinaryOperator::Gt => {
-                                low = Bound::Excluded(ck);
-                                used[ci] = true;
+                                low = tighten_low(low, Bound::Excluded(ck));
+                                range_used[ci] = true;
                             }
                             BinaryOperator::Gte => {
-                                low = Bound::Included(ck);
-                                used[ci] = true;
+                                low = tighten_low(low, Bound::Included(ck));
+                                range_used[ci] = true;
                             }
                             BinaryOperator::Lt => {
-                                high = Bound::Excluded(ck);
-                                used[ci] = true;
+                                high = tighten_high(high, Bound::Excluded(ck));
+                                range_used[ci] = true;
                             }
                             BinaryOperator::Lte => {
-                                high = Bound::Included(ck);
-                                used[ci] = true;
+                                high = tighten_high(high, Bound::Included(ck));
+                                range_used[ci] = true;
                             }
                             _ => {}
                         }
@@ -1515,67 +1538,102 @@ impl<'a> QueryPlanner<'a> {
                     if let (BoundExpr::Column(ord), BoundExpr::Literal(lv), BoundExpr::Literal(hv)) =
                         (expr.as_ref(), low_e.as_ref(), high_e.as_ref())
                         && *ord == col_ordinal
-                        && !lv.is_null()
-                        && !hv.is_null()
-                        && let (Ok(cl), Ok(ch)) = (
-                            lv.cast_to(&col_schema.data_type),
-                            hv.cast_to(&col_schema.data_type),
+                        && let (Some(cl), Some(ch)) = (
+                            lossless_cast_for_index(lv, &col_schema.data_type),
+                            lossless_cast_for_index(hv, &col_schema.data_type),
                         )
                     {
-                        low = Bound::Included(CompositeKey::single(cl.to_key()));
-                        high = Bound::Included(CompositeKey::single(ch.to_key()));
-                        used[ci] = true;
+                        low = tighten_low(low, Bound::Included(CompositeKey::single(cl.to_key())));
+                        high =
+                            tighten_high(high, Bound::Included(CompositeKey::single(ch.to_key())));
+                        range_used[ci] = true;
                     }
                 } else if let BoundExpr::InList {
                     expr,
                     list,
                     negated: false,
                 } = &conj.expr
+                    && in_keys.is_none()
                     && let BoundExpr::Column(ord) = expr.as_ref()
                     && *ord == col_ordinal
                 {
                     let mut keys = Vec::with_capacity(list.len());
-                    let mut all_lit = true;
+                    let mut all_usable = true;
                     for item in list {
                         if let BoundExpr::Literal(v) = item {
-                            if !v.is_null()
-                                && let Ok(c) = v.cast_to(&col_schema.data_type)
-                            {
+                            if v.is_null() {
+                                continue;
+                            }
+                            if let Some(c) = lossless_cast_for_index(v, &col_schema.data_type) {
                                 keys.push(CompositeKey::single(c.to_key()));
+                            } else {
+                                all_usable = false;
+                                break;
                             }
                         } else {
-                            all_lit = false;
+                            all_usable = false;
                             break;
                         }
                     }
-                    if all_lit && !keys.is_empty() {
-                        in_keys = Some(keys);
-                        used[ci] = true;
+                    if all_usable && !keys.is_empty() {
+                        in_keys = Some((ci, keys));
                     }
                 }
             }
 
-            let residual_parts: Vec<TypedExpr> = conjuncts
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !used[*i])
-                .map(|(_, c)| c.clone())
-                .collect();
-            let residual = combine_conjuncts(residual_parts);
-
-            let candidate = if let Some(ck) = exact {
+            let candidate = if let Some((used_ci, ck)) = exact {
+                let residual_parts: Vec<TypedExpr> = conjuncts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != used_ci)
+                    .map(|(_, c)| c.clone())
+                    .collect();
                 let sel = if index.is_unique { 0.001 } else { 0.03 };
-                Some((index, IndexBounds::Exact(ck), residual, sel))
-            } else if let Some(keys) = in_keys {
+                Some((
+                    index,
+                    IndexBounds::Exact(ck),
+                    combine_conjuncts(residual_parts),
+                    sel,
+                ))
+            } else if let Some((used_ci, keys)) = in_keys {
+                let residual_parts: Vec<TypedExpr> = conjuncts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != used_ci)
+                    .map(|(_, c)| c.clone())
+                    .collect();
                 let sel = (keys.len() as f64 * 0.01).min(0.25);
-                Some((index, IndexBounds::InList(keys), residual, sel))
+                Some((
+                    index,
+                    IndexBounds::InList(keys),
+                    combine_conjuncts(residual_parts),
+                    sel,
+                ))
             } else if !matches!(low, Bound::Unbounded) || !matches!(high, Bound::Unbounded) {
-                let sel = if !matches!(low, Bound::Unbounded) && !matches!(high, Bound::Unbounded) {
-                    0.10
-                } else {
-                    0.20
+                let both_bounded =
+                    !matches!(low, Bound::Unbounded) && !matches!(high, Bound::Unbounded);
+                // SqlKey::Null sorts last (type_rank 255). Cap open upper bounds below Null so
+                // predicates like `WHERE a > 7` never include NULL entries from the B+Tree tail.
+                let capped_high = match high {
+                    Bound::Unbounded => Bound::Excluded(CompositeKey::single(SqlKey::Null)),
+                    other => other,
                 };
-                Some((index, IndexBounds::Range { low, high }, residual, sel))
+                let residual_parts: Vec<TypedExpr> = conjuncts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !range_used[*i])
+                    .map(|(_, c)| c.clone())
+                    .collect();
+                let sel = if both_bounded { 0.10 } else { 0.20 };
+                Some((
+                    index,
+                    IndexBounds::Range {
+                        low,
+                        high: capped_high,
+                    },
+                    combine_conjuncts(residual_parts),
+                    sel,
+                ))
             } else {
                 None
             };
@@ -1597,6 +1655,11 @@ impl<'a> QueryPlanner<'a> {
                 data_type: DataType::Int64,
                 nullable: false,
             }),
+            Expr::Default => Err(dql_err!(
+                ErrorCode::PlannerError,
+                "planner::default",
+                "DEFAULT is only valid in INSERT VALUES"
+            )),
             Expr::Parameter(idx) => {
                 let val = self
                     .params
@@ -1621,14 +1684,30 @@ impl<'a> QueryPlanner<'a> {
                 data_type: lit.value.data_type().unwrap_or(DataType::Text),
                 nullable: lit.value.is_null(),
             }),
-            Expr::ColumnRef(col_ref) => {
-                let (idx, col) = resolve_column(schema, &col_ref.parts)?;
-                Ok(TypedExpr {
+            Expr::ColumnRef(col_ref) => match resolve_column(schema, &col_ref.parts) {
+                Ok((idx, col)) => Ok(TypedExpr {
                     expr: BoundExpr::Column(idx),
                     data_type: col.data_type.clone(),
                     nullable: col.nullable,
-                })
-            }
+                }),
+                Err(inner_err) if inner_err.error_code == ErrorCode::NotFound => {
+                    for (depth, outer_schema) in self.outer_scopes.iter().rev().enumerate() {
+                        match resolve_column(outer_schema, &col_ref.parts) {
+                            Ok((col_idx, col)) => {
+                                return Ok(TypedExpr {
+                                    expr: BoundExpr::OuterColumn { depth, col_idx },
+                                    data_type: col.data_type.clone(),
+                                    nullable: col.nullable,
+                                });
+                            }
+                            Err(e) if e.error_code == ErrorCode::NotFound => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Err(inner_err)
+                }
+                Err(err) => Err(err),
+            },
             Expr::Unary(unary) => {
                 let inner = self.bind_expr(&unary.expr, schema)?;
                 let data_type = match unary.op {
@@ -1754,7 +1833,7 @@ impl<'a> QueryPlanner<'a> {
                         })
                     }
                     InListSource::Subquery(sub) => {
-                        let sub_plan = self.plan_select(sub)?;
+                        let sub_plan = self.plan_subquery(sub, schema)?;
                         Ok(TypedExpr {
                             expr: BoundExpr::InSubquery {
                                 expr: Box::new(e.expr),
@@ -1768,7 +1847,7 @@ impl<'a> QueryPlanner<'a> {
                 }
             }
             Expr::Subquery(sub) => {
-                let sub_plan = self.plan_select(&sub.query)?;
+                let sub_plan = self.plan_subquery(&sub.query, schema)?;
                 let dt = sub_plan
                     .schema()
                     .first()
@@ -1781,7 +1860,7 @@ impl<'a> QueryPlanner<'a> {
                 })
             }
             Expr::Exists(ex) => {
-                let sub_plan = self.plan_select(&ex.query)?;
+                let sub_plan = self.plan_subquery(&ex.query, schema)?;
                 Ok(TypedExpr {
                     expr: BoundExpr::Exists {
                         subquery: Box::new(sub_plan),
@@ -3189,9 +3268,8 @@ fn expr_has_aggregate(expr: &Expr) -> bool {
 
 fn infer_func_return_type(name: &str, args: &[TypedExpr]) -> DqlResult<DataType> {
     match name {
-        "COUNT" | "LENGTH" | "CHAR_LENGTH" | "EXTRACT" | "POSITION" | "STRPOS" => {
-            Ok(DataType::Int64)
-        }
+        "COUNT" | "LENGTH" | "CHAR_LENGTH" | "EXTRACT" | "POSITION" | "STRPOS" | "NEXTVAL"
+        | "CURRVAL" | "SETVAL" => Ok(DataType::Int64),
         "SUM" => Ok(args
             .first()
             .map(|a| {
@@ -3455,6 +3533,73 @@ fn extract_col_lit_cmp(expr: &BoundExpr) -> Option<(usize, BinaryOperator, Scala
     }
 }
 
+/// Cast a literal to an indexed column's type only when the cast is exact and lossless
+/// (never truncating floats like `5.5` into `5`, overflowing ints, or matching NULL/NaN).
+fn lossless_cast_for_index(lit: &ScalarValue, target: &DataType) -> Option<ScalarValue> {
+    if lit.is_null() {
+        return None;
+    }
+    if matches!(lit, ScalarValue::Float32(f) if f.is_nan())
+        || matches!(lit, ScalarValue::Float64(f) if f.is_nan())
+    {
+        return None;
+    }
+    let casted = lit.cast_to(target).ok()?;
+    if casted.compare(lit).ok()? == std::cmp::Ordering::Equal {
+        Some(casted)
+    } else {
+        None
+    }
+}
+
+fn tighten_low(current: Bound<CompositeKey>, next: Bound<CompositeKey>) -> Bound<CompositeKey> {
+    match (&current, &next) {
+        (Bound::Unbounded, _) => next,
+        (_, Bound::Unbounded) => current,
+        (Bound::Included(a), Bound::Included(b)) => {
+            if b > a {
+                next
+            } else {
+                current
+            }
+        }
+        (Bound::Included(a), Bound::Excluded(b)) => {
+            if b >= a {
+                next
+            } else {
+                current
+            }
+        }
+        (Bound::Excluded(a), Bound::Included(b)) | (Bound::Excluded(a), Bound::Excluded(b)) => {
+            if b > a { next } else { current }
+        }
+    }
+}
+
+fn tighten_high(current: Bound<CompositeKey>, next: Bound<CompositeKey>) -> Bound<CompositeKey> {
+    match (&current, &next) {
+        (Bound::Unbounded, _) => next,
+        (_, Bound::Unbounded) => current,
+        (Bound::Included(a), Bound::Included(b)) => {
+            if b < a {
+                next
+            } else {
+                current
+            }
+        }
+        (Bound::Included(a), Bound::Excluded(b)) => {
+            if b <= a {
+                next
+            } else {
+                current
+            }
+        }
+        (Bound::Excluded(a), Bound::Included(b)) | (Bound::Excluded(a), Bound::Excluded(b)) => {
+            if b < a { next } else { current }
+        }
+    }
+}
+
 /// Extract an equi-join key pair `(left_expr, right_expr)` where `left_expr` only references
 /// columns `< left_len` and `right_expr` only references columns `>= left_len` (re-indexed to 0..right_len).
 fn extract_equi_join_pair(pred: &TypedExpr, left_len: usize) -> Option<(TypedExpr, TypedExpr)> {
@@ -3528,7 +3673,13 @@ fn collect_column_refs(expr: &BoundExpr) -> Vec<usize> {
                     visit(i, out);
                 }
             }
-            BoundExpr::InSubquery { expr, .. } => visit(expr, out),
+            BoundExpr::InSubquery { expr, subquery, .. } => {
+                visit(expr, out);
+                collect_outer_refs_in_plan(subquery, 0, out);
+            }
+            BoundExpr::ScalarSubquery(subquery) | BoundExpr::Exists { subquery, .. } => {
+                collect_outer_refs_in_plan(subquery, 0, out);
+            }
             BoundExpr::Case {
                 operand,
                 when_clauses,
@@ -3545,10 +3696,7 @@ fn collect_column_refs(expr: &BoundExpr) -> Vec<usize> {
                     visit(el, out);
                 }
             }
-            BoundExpr::Literal(_)
-            | BoundExpr::Wildcard
-            | BoundExpr::ScalarSubquery(_)
-            | BoundExpr::Exists { .. } => {}
+            BoundExpr::OuterColumn { .. } | BoundExpr::Literal(_) | BoundExpr::Wildcard => {}
         }
     }
     visit(expr, &mut out);
@@ -3614,7 +3762,14 @@ fn shift_bound_expr(expr: &BoundExpr, delta: isize) -> BoundExpr {
             negated,
         } => BoundExpr::InSubquery {
             expr: Box::new(shift_bound_expr(expr, delta)),
-            subquery: subquery.clone(),
+            subquery: Box::new(shift_outer_refs_in_plan(subquery, 0, delta)),
+            negated: *negated,
+        },
+        BoundExpr::ScalarSubquery(subquery) => {
+            BoundExpr::ScalarSubquery(Box::new(shift_outer_refs_in_plan(subquery, 0, delta)))
+        }
+        BoundExpr::Exists { subquery, negated } => BoundExpr::Exists {
+            subquery: Box::new(shift_outer_refs_in_plan(subquery, 0, delta)),
             negated: *negated,
         },
         BoundExpr::Case {
@@ -4260,14 +4415,22 @@ fn remap_bound_expr(expr: &BoundExpr, remap: &[Option<usize>]) -> BoundExpr {
             negated,
         } => BoundExpr::InSubquery {
             expr: Box::new(remap_bound_expr(expr, remap)),
-            subquery: Box::new(prune_projections((**subquery).clone())),
+            subquery: Box::new(remap_outer_refs_in_plan(
+                &prune_projections((**subquery).clone()),
+                0,
+                remap,
+            )),
             negated: *negated,
         },
-        BoundExpr::ScalarSubquery(sub) => {
-            BoundExpr::ScalarSubquery(Box::new(prune_projections((**sub).clone())))
-        }
+        BoundExpr::ScalarSubquery(sub) => BoundExpr::ScalarSubquery(Box::new(
+            remap_outer_refs_in_plan(&prune_projections((**sub).clone()), 0, remap),
+        )),
         BoundExpr::Exists { subquery, negated } => BoundExpr::Exists {
-            subquery: Box::new(prune_projections((**subquery).clone())),
+            subquery: Box::new(remap_outer_refs_in_plan(
+                &prune_projections((**subquery).clone()),
+                0,
+                remap,
+            )),
             negated: *negated,
         },
         BoundExpr::Case {
@@ -4287,6 +4450,701 @@ fn remap_bound_expr(expr: &BoundExpr, remap: &[Option<usize>]) -> BoundExpr {
                 .map(|e| Box::new(remap_bound_expr(e, remap))),
         },
         other => other.clone(),
+    }
+}
+
+impl PhysicalPlan {
+    /// Returns true if any expression inside this plan references an enclosing query's columns.
+    pub fn has_outer_refs(&self) -> bool {
+        let mut found = false;
+        visit_plan_outer_refs(self, 0, &mut |depth, _| {
+            if depth == 0 {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Instantiate a correlated subquery plan for a specific outer row by substituting
+    /// `OuterColumn { depth: 0, col_idx }` with `Literal(outer_row[col_idx])` and decrementing
+    /// any deeper outer references (`depth > 0`) by 1.
+    pub fn bind_outer_row(&self, outer_row: &[ScalarValue]) -> PhysicalPlan {
+        transform_plan_outer_refs(self, 0, &|depth, col_idx, target_depth| {
+            if depth == target_depth {
+                BoundExpr::Literal(outer_row.get(col_idx).cloned().unwrap_or(ScalarValue::Null))
+            } else if depth > target_depth {
+                BoundExpr::OuterColumn {
+                    depth: depth - 1,
+                    col_idx,
+                }
+            } else {
+                BoundExpr::OuterColumn { depth, col_idx }
+            }
+        })
+    }
+}
+
+fn collect_outer_refs_in_plan(plan: &PhysicalPlan, target_depth: usize, out: &mut Vec<usize>) {
+    visit_plan_outer_refs(plan, target_depth, &mut |depth, col_idx| {
+        if depth == target_depth {
+            out.push(col_idx);
+        }
+    });
+}
+
+fn shift_outer_refs_in_plan(
+    plan: &PhysicalPlan,
+    target_depth: usize,
+    delta: isize,
+) -> PhysicalPlan {
+    transform_plan_outer_refs(plan, target_depth, &|depth, col_idx, cur_target| {
+        if depth == cur_target {
+            BoundExpr::OuterColumn {
+                depth,
+                col_idx: (col_idx as isize + delta) as usize,
+            }
+        } else {
+            BoundExpr::OuterColumn { depth, col_idx }
+        }
+    })
+}
+
+fn remap_outer_refs_in_plan(
+    plan: &PhysicalPlan,
+    target_depth: usize,
+    remap: &[Option<usize>],
+) -> PhysicalPlan {
+    transform_plan_outer_refs(plan, target_depth, &|depth, col_idx, cur_target| {
+        if depth == cur_target {
+            let mapped = remap
+                .get(col_idx)
+                .and_then(|o| *o)
+                .expect("referenced outer column must remain in pruned schema");
+            BoundExpr::OuterColumn {
+                depth,
+                col_idx: mapped,
+            }
+        } else {
+            BoundExpr::OuterColumn { depth, col_idx }
+        }
+    })
+}
+
+fn visit_expr_outer_refs<F: FnMut(usize, usize)>(
+    expr: &BoundExpr,
+    target_depth: usize,
+    cb: &mut F,
+) {
+    match expr {
+        BoundExpr::OuterColumn { depth, col_idx } => cb(*depth, *col_idx),
+        BoundExpr::Binary { left, right, .. } => {
+            visit_expr_outer_refs(left, target_depth, cb);
+            visit_expr_outer_refs(right, target_depth, cb);
+        }
+        BoundExpr::Unary { expr, .. } | BoundExpr::Cast { expr, .. } => {
+            visit_expr_outer_refs(expr, target_depth, cb);
+        }
+        BoundExpr::FuncCall { args, .. } => {
+            for a in args {
+                visit_expr_outer_refs(a, target_depth, cb);
+            }
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            visit_expr_outer_refs(expr, target_depth, cb);
+            visit_expr_outer_refs(low, target_depth, cb);
+            visit_expr_outer_refs(high, target_depth, cb);
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            visit_expr_outer_refs(expr, target_depth, cb);
+            for item in list {
+                visit_expr_outer_refs(item, target_depth, cb);
+            }
+        }
+        BoundExpr::InSubquery { expr, subquery, .. } => {
+            visit_expr_outer_refs(expr, target_depth, cb);
+            visit_plan_outer_refs(subquery, target_depth + 1, cb);
+        }
+        BoundExpr::ScalarSubquery(subquery) | BoundExpr::Exists { subquery, .. } => {
+            visit_plan_outer_refs(subquery, target_depth + 1, cb);
+        }
+        BoundExpr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(o) = operand {
+                visit_expr_outer_refs(o, target_depth, cb);
+            }
+            for (w, t) in when_clauses {
+                visit_expr_outer_refs(w, target_depth, cb);
+                visit_expr_outer_refs(t, target_depth, cb);
+            }
+            if let Some(el) = else_clause {
+                visit_expr_outer_refs(el, target_depth, cb);
+            }
+        }
+        BoundExpr::Column(_) | BoundExpr::Literal(_) | BoundExpr::Wildcard => {}
+    }
+}
+
+fn visit_plan_outer_refs<F: FnMut(usize, usize)>(
+    plan: &PhysicalPlan,
+    target_depth: usize,
+    cb: &mut F,
+) {
+    match plan {
+        PhysicalPlan::Values { rows, .. } => {
+            for r in rows {
+                for e in r {
+                    visit_expr_outer_refs(&e.expr, target_depth, cb);
+                }
+            }
+        }
+        PhysicalPlan::SeqScan { predicate, .. } => {
+            if let Some(p) = predicate {
+                visit_expr_outer_refs(&p.expr, target_depth, cb);
+            }
+        }
+        PhysicalPlan::IndexScan {
+            residual_predicate, ..
+        } => {
+            if let Some(p) = residual_predicate {
+                visit_expr_outer_refs(&p.expr, target_depth, cb);
+            }
+        }
+        PhysicalPlan::CteScan { plan, .. } => visit_plan_outer_refs(plan, target_depth, cb),
+        PhysicalPlan::Filter {
+            input, predicate, ..
+        } => {
+            visit_plan_outer_refs(input, target_depth, cb);
+            visit_expr_outer_refs(&predicate.expr, target_depth, cb);
+        }
+        PhysicalPlan::Project {
+            input, expressions, ..
+        } => {
+            visit_plan_outer_refs(input, target_depth, cb);
+            for e in expressions {
+                visit_expr_outer_refs(&e.expr, target_depth, cb);
+            }
+        }
+        PhysicalPlan::NestedLoopJoin {
+            left,
+            right,
+            condition,
+            ..
+        } => {
+            visit_plan_outer_refs(left, target_depth, cb);
+            visit_plan_outer_refs(right, target_depth, cb);
+            if let Some(c) = condition {
+                visit_expr_outer_refs(&c.expr, target_depth, cb);
+            }
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            left_keys,
+            right_keys,
+            residual_condition,
+            ..
+        } => {
+            visit_plan_outer_refs(left, target_depth, cb);
+            visit_plan_outer_refs(right, target_depth, cb);
+            for k in left_keys {
+                visit_expr_outer_refs(&k.expr, target_depth, cb);
+            }
+            for k in right_keys {
+                visit_expr_outer_refs(&k.expr, target_depth, cb);
+            }
+            if let Some(c) = residual_condition {
+                visit_expr_outer_refs(&c.expr, target_depth, cb);
+            }
+        }
+        PhysicalPlan::HashAggregate {
+            input,
+            group_keys,
+            aggregates,
+            having,
+            ..
+        } => {
+            visit_plan_outer_refs(input, target_depth, cb);
+            for k in group_keys {
+                visit_expr_outer_refs(&k.expr, target_depth, cb);
+            }
+            for agg in aggregates {
+                for a in &agg.args {
+                    visit_expr_outer_refs(&a.expr, target_depth, cb);
+                }
+            }
+            if let Some(h) = having {
+                visit_expr_outer_refs(&h.expr, target_depth, cb);
+            }
+        }
+        PhysicalPlan::Window { input, windows, .. } => {
+            visit_plan_outer_refs(input, target_depth, cb);
+            for w in windows {
+                for a in &w.args {
+                    visit_expr_outer_refs(&a.expr, target_depth, cb);
+                }
+                for p in &w.partition_by {
+                    visit_expr_outer_refs(&p.expr, target_depth, cb);
+                }
+                for o in &w.order_by {
+                    visit_expr_outer_refs(&o.expr.expr, target_depth, cb);
+                }
+            }
+        }
+        PhysicalPlan::Distinct { input, .. } | PhysicalPlan::Limit { input, .. } => {
+            visit_plan_outer_refs(input, target_depth, cb);
+        }
+        PhysicalPlan::Sort { input, items, .. } | PhysicalPlan::TopN { input, items, .. } => {
+            visit_plan_outer_refs(input, target_depth, cb);
+            for it in items {
+                visit_expr_outer_refs(&it.expr.expr, target_depth, cb);
+            }
+        }
+        PhysicalPlan::SetOp { left, right, .. } => {
+            visit_plan_outer_refs(left, target_depth, cb);
+            visit_plan_outer_refs(right, target_depth, cb);
+        }
+    }
+}
+
+fn transform_typed_outer_refs<F: Fn(usize, usize, usize) -> BoundExpr>(
+    typed: &TypedExpr,
+    target_depth: usize,
+    f: &F,
+) -> TypedExpr {
+    TypedExpr {
+        expr: transform_expr_outer_refs(&typed.expr, target_depth, f),
+        data_type: typed.data_type.clone(),
+        nullable: typed.nullable,
+    }
+}
+
+fn transform_expr_outer_refs<F: Fn(usize, usize, usize) -> BoundExpr>(
+    expr: &BoundExpr,
+    target_depth: usize,
+    f: &F,
+) -> BoundExpr {
+    match expr {
+        BoundExpr::OuterColumn { depth, col_idx } => f(*depth, *col_idx, target_depth),
+        BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
+            left: Box::new(transform_expr_outer_refs(left, target_depth, f)),
+            op: *op,
+            right: Box::new(transform_expr_outer_refs(right, target_depth, f)),
+        },
+        BoundExpr::Unary { op, expr } => BoundExpr::Unary {
+            op: *op,
+            expr: Box::new(transform_expr_outer_refs(expr, target_depth, f)),
+        },
+        BoundExpr::FuncCall {
+            name,
+            distinct,
+            args,
+        } => BoundExpr::FuncCall {
+            name: name.clone(),
+            distinct: *distinct,
+            args: args
+                .iter()
+                .map(|a| transform_expr_outer_refs(a, target_depth, f))
+                .collect(),
+        },
+        BoundExpr::Cast { expr, data_type } => BoundExpr::Cast {
+            expr: Box::new(transform_expr_outer_refs(expr, target_depth, f)),
+            data_type: data_type.clone(),
+        },
+        BoundExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => BoundExpr::Between {
+            expr: Box::new(transform_expr_outer_refs(expr, target_depth, f)),
+            low: Box::new(transform_expr_outer_refs(low, target_depth, f)),
+            high: Box::new(transform_expr_outer_refs(high, target_depth, f)),
+            negated: *negated,
+        },
+        BoundExpr::InList {
+            expr,
+            list,
+            negated,
+        } => BoundExpr::InList {
+            expr: Box::new(transform_expr_outer_refs(expr, target_depth, f)),
+            list: list
+                .iter()
+                .map(|i| transform_expr_outer_refs(i, target_depth, f))
+                .collect(),
+            negated: *negated,
+        },
+        BoundExpr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => BoundExpr::InSubquery {
+            expr: Box::new(transform_expr_outer_refs(expr, target_depth, f)),
+            subquery: Box::new(transform_plan_outer_refs(subquery, target_depth + 1, f)),
+            negated: *negated,
+        },
+        BoundExpr::ScalarSubquery(subquery) => BoundExpr::ScalarSubquery(Box::new(
+            transform_plan_outer_refs(subquery, target_depth + 1, f),
+        )),
+        BoundExpr::Exists { subquery, negated } => BoundExpr::Exists {
+            subquery: Box::new(transform_plan_outer_refs(subquery, target_depth + 1, f)),
+            negated: *negated,
+        },
+        BoundExpr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => BoundExpr::Case {
+            operand: operand
+                .as_ref()
+                .map(|o| Box::new(transform_expr_outer_refs(o, target_depth, f))),
+            when_clauses: when_clauses
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        transform_expr_outer_refs(w, target_depth, f),
+                        transform_expr_outer_refs(t, target_depth, f),
+                    )
+                })
+                .collect(),
+            else_clause: else_clause
+                .as_ref()
+                .map(|e| Box::new(transform_expr_outer_refs(e, target_depth, f))),
+        },
+        other => other.clone(),
+    }
+}
+
+fn transform_plan_outer_refs<F: Fn(usize, usize, usize) -> BoundExpr>(
+    plan: &PhysicalPlan,
+    target_depth: usize,
+    f: &F,
+) -> PhysicalPlan {
+    match plan {
+        PhysicalPlan::Values {
+            rows,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Values {
+            rows: rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|e| transform_typed_outer_refs(e, target_depth, f))
+                        .collect()
+                })
+                .collect(),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::SeqScan {
+            table_id,
+            table_name,
+            alias,
+            schema,
+            projection,
+            predicate,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::SeqScan {
+            table_id: *table_id,
+            table_name: table_name.clone(),
+            alias: alias.clone(),
+            schema: schema.clone(),
+            projection: projection.clone(),
+            predicate: predicate
+                .as_ref()
+                .map(|p| transform_typed_outer_refs(p, target_depth, f)),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::IndexScan {
+            index_name,
+            table_id,
+            table_name,
+            alias,
+            schema,
+            projection,
+            bounds,
+            residual_predicate,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::IndexScan {
+            index_name: index_name.clone(),
+            table_id: *table_id,
+            table_name: table_name.clone(),
+            alias: alias.clone(),
+            schema: schema.clone(),
+            projection: projection.clone(),
+            bounds: bounds.clone(),
+            residual_predicate: residual_predicate
+                .as_ref()
+                .map(|p| transform_typed_outer_refs(p, target_depth, f)),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::CteScan {
+            cte_name,
+            alias,
+            plan,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::CteScan {
+            cte_name: cte_name.clone(),
+            alias: alias.clone(),
+            plan: Box::new(transform_plan_outer_refs(plan, target_depth, f)),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::Filter {
+            input,
+            predicate,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Filter {
+            input: Box::new(transform_plan_outer_refs(input, target_depth, f)),
+            predicate: transform_typed_outer_refs(predicate, target_depth, f),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::Project {
+            input,
+            expressions,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Project {
+            input: Box::new(transform_plan_outer_refs(input, target_depth, f)),
+            expressions: expressions
+                .iter()
+                .map(|e| transform_typed_outer_refs(e, target_depth, f))
+                .collect(),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::NestedLoopJoin {
+            left,
+            right,
+            join_type,
+            condition,
+            schema,
+            estimated_rows,
+            cost,
+            reason,
+        } => PhysicalPlan::NestedLoopJoin {
+            left: Box::new(transform_plan_outer_refs(left, target_depth, f)),
+            right: Box::new(transform_plan_outer_refs(right, target_depth, f)),
+            join_type: *join_type,
+            condition: condition
+                .as_ref()
+                .map(|c| transform_typed_outer_refs(c, target_depth, f)),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+            reason: reason.clone(),
+        },
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            build_left,
+            left_keys,
+            right_keys,
+            residual_condition,
+            schema,
+            estimated_rows,
+            cost,
+            reason,
+        } => PhysicalPlan::HashJoin {
+            left: Box::new(transform_plan_outer_refs(left, target_depth, f)),
+            right: Box::new(transform_plan_outer_refs(right, target_depth, f)),
+            join_type: *join_type,
+            build_left: *build_left,
+            left_keys: left_keys
+                .iter()
+                .map(|k| transform_typed_outer_refs(k, target_depth, f))
+                .collect(),
+            right_keys: right_keys
+                .iter()
+                .map(|k| transform_typed_outer_refs(k, target_depth, f))
+                .collect(),
+            residual_condition: residual_condition
+                .as_ref()
+                .map(|c| transform_typed_outer_refs(c, target_depth, f)),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+            reason: reason.clone(),
+        },
+        PhysicalPlan::HashAggregate {
+            input,
+            group_keys,
+            aggregates,
+            having,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::HashAggregate {
+            input: Box::new(transform_plan_outer_refs(input, target_depth, f)),
+            group_keys: group_keys
+                .iter()
+                .map(|k| transform_typed_outer_refs(k, target_depth, f))
+                .collect(),
+            aggregates: aggregates
+                .iter()
+                .map(|agg| AggregateCall {
+                    func: agg.func,
+                    distinct: agg.distinct,
+                    args: agg
+                        .args
+                        .iter()
+                        .map(|a| transform_typed_outer_refs(a, target_depth, f))
+                        .collect(),
+                    output_type: agg.output_type.clone(),
+                })
+                .collect(),
+            having: having
+                .as_ref()
+                .map(|h| transform_typed_outer_refs(h, target_depth, f)),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::Window {
+            input,
+            windows,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Window {
+            input: Box::new(transform_plan_outer_refs(input, target_depth, f)),
+            windows: windows
+                .iter()
+                .map(|w| BoundWindowCall {
+                    func: w.func,
+                    args: w
+                        .args
+                        .iter()
+                        .map(|a| transform_typed_outer_refs(a, target_depth, f))
+                        .collect(),
+                    partition_by: w
+                        .partition_by
+                        .iter()
+                        .map(|p| transform_typed_outer_refs(p, target_depth, f))
+                        .collect(),
+                    order_by: w
+                        .order_by
+                        .iter()
+                        .map(|o| BoundOrderItem {
+                            expr: transform_typed_outer_refs(&o.expr, target_depth, f),
+                            direction: o.direction,
+                            nulls_first: o.nulls_first,
+                        })
+                        .collect(),
+                    output_type: w.output_type.clone(),
+                    nullable: w.nullable,
+                })
+                .collect(),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::Distinct {
+            input,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Distinct {
+            input: Box::new(transform_plan_outer_refs(input, target_depth, f)),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::Sort {
+            input,
+            items,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Sort {
+            input: Box::new(transform_plan_outer_refs(input, target_depth, f)),
+            items: items
+                .iter()
+                .map(|it| BoundOrderItem {
+                    expr: transform_typed_outer_refs(&it.expr, target_depth, f),
+                    direction: it.direction,
+                    nulls_first: it.nulls_first,
+                })
+                .collect(),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::TopN {
+            input,
+            items,
+            limit,
+            offset,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::TopN {
+            input: Box::new(transform_plan_outer_refs(input, target_depth, f)),
+            items: items
+                .iter()
+                .map(|it| BoundOrderItem {
+                    expr: transform_typed_outer_refs(&it.expr, target_depth, f),
+                    direction: it.direction,
+                    nulls_first: it.nulls_first,
+                })
+                .collect(),
+            limit: *limit,
+            offset: *offset,
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::Limit {
+            input,
+            limit,
+            offset,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Limit {
+            input: Box::new(transform_plan_outer_refs(input, target_depth, f)),
+            limit: *limit,
+            offset: *offset,
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
+        PhysicalPlan::SetOp {
+            op,
+            left,
+            right,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::SetOp {
+            op: *op,
+            left: Box::new(transform_plan_outer_refs(left, target_depth, f)),
+            right: Box::new(transform_plan_outer_refs(right, target_depth, f)),
+            schema: schema.clone(),
+            estimated_rows: *estimated_rows,
+            cost: *cost,
+        },
     }
 }
 
@@ -4563,6 +5421,7 @@ mod tests {
                         ordinal_pos: 1,
                         is_primary_key: true,
                         is_unique: true,
+                        is_serial: false,
                         check_expr: None,
                     },
                     ColumnSchema {
@@ -4574,6 +5433,7 @@ mod tests {
                         ordinal_pos: 2,
                         is_primary_key: false,
                         is_unique: true,
+                        is_serial: false,
                         check_expr: None,
                     },
                 ],

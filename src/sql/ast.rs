@@ -110,6 +110,36 @@ impl ObjectName {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForeignKeyAction {
+    #[default]
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+}
+
+impl ForeignKeyAction {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::NoAction => 0,
+            Self::Restrict => 1,
+            Self::Cascade => 2,
+            Self::SetNull => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::NoAction),
+            1 => Some(Self::Restrict),
+            2 => Some(Self::Cascade),
+            3 => Some(Self::SetNull),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     pub node_type: AstNodeType,
@@ -120,6 +150,7 @@ pub struct ColumnDef {
     pub default_value: Option<Expr>,
     pub is_primary_key: bool,
     pub is_unique: bool,
+    pub is_serial: bool,
     pub check_expr: Option<Expr>,
 }
 
@@ -132,6 +163,8 @@ pub enum TableConstraint {
         columns: Vec<String>,
         ref_table: ObjectName,
         ref_columns: Vec<String>,
+        on_delete: ForeignKeyAction,
+        on_update: ForeignKeyAction,
     },
 }
 
@@ -423,6 +456,124 @@ pub enum Expr {
     Window(WindowExpr),
     Wildcard,
     Parameter(usize),
+    Default,
+}
+
+impl Expr {
+    /// Render an expression back into unambiguous SQL suitable for catalog persistence
+    /// (`DEFAULT` / `CHECK` expressions) and re-parsing via `parse_expr_str`.
+    pub fn to_sql(&self) -> String {
+        match self {
+            Expr::Binary(b) => {
+                let op = match b.op {
+                    BinaryOperator::Eq => "=",
+                    BinaryOperator::NotEq => "<>",
+                    BinaryOperator::Lt => "<",
+                    BinaryOperator::Lte => "<=",
+                    BinaryOperator::Gt => ">",
+                    BinaryOperator::Gte => ">=",
+                    BinaryOperator::Add => "+",
+                    BinaryOperator::Sub => "-",
+                    BinaryOperator::Mul => "*",
+                    BinaryOperator::Div => "/",
+                    BinaryOperator::Mod => "%",
+                    BinaryOperator::Concat => "||",
+                    BinaryOperator::And => "AND",
+                    BinaryOperator::Or => "OR",
+                    BinaryOperator::Like => "LIKE",
+                    BinaryOperator::ILike => "ILIKE",
+                    BinaryOperator::Is => "IS",
+                    BinaryOperator::IsNot => "IS NOT",
+                    BinaryOperator::L2Distance => "<->",
+                    BinaryOperator::CosineDistance => "<=>",
+                };
+                format!("({} {} {})", b.left.to_sql(), op, b.right.to_sql())
+            }
+            Expr::Unary(u) => match u.op {
+                UnaryOperator::Plus => format!("(+{})", u.expr.to_sql()),
+                UnaryOperator::Minus => format!("(-{})", u.expr.to_sql()),
+                UnaryOperator::Not => format!("(NOT {})", u.expr.to_sql()),
+            },
+            Expr::ColumnRef(c) => c
+                .parts
+                .iter()
+                .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join("."),
+            Expr::Literal(l) => match &l.value {
+                ScalarValue::Null => "NULL".to_string(),
+                ScalarValue::Bool(true) => "TRUE".to_string(),
+                ScalarValue::Bool(false) => "FALSE".to_string(),
+                ScalarValue::Int8(v) => v.to_string(),
+                ScalarValue::Int16(v) => v.to_string(),
+                ScalarValue::Int32(v) => v.to_string(),
+                ScalarValue::Int64(v) => v.to_string(),
+                ScalarValue::Float32(v) => {
+                    let s = v.to_string();
+                    if s.contains('.') || s.contains('e') || s.contains('E') {
+                        s
+                    } else {
+                        format!("{}.0", s)
+                    }
+                }
+                ScalarValue::Float64(v) => {
+                    let s = v.to_string();
+                    if s.contains('.') || s.contains('e') || s.contains('E') {
+                        s
+                    } else {
+                        format!("{}.0", s)
+                    }
+                }
+                ScalarValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
+                other => format!("'{}'", other.to_string().replace('\'', "''")),
+            },
+            Expr::FuncCall(f) => {
+                let distinct = if f.distinct { "DISTINCT " } else { "" };
+                let args: Vec<String> = f.args.iter().map(Expr::to_sql).collect();
+                format!("{}({}{})", f.name, distinct, args.join(", "))
+            }
+            Expr::Cast(c) => format!("CAST({} AS {})", c.expr.to_sql(), c.data_type.type_name()),
+            Expr::Between(b) => {
+                let not = if b.negated { "NOT " } else { "" };
+                format!(
+                    "({} {}BETWEEN {} AND {})",
+                    b.expr.to_sql(),
+                    not,
+                    b.low.to_sql(),
+                    b.high.to_sql()
+                )
+            }
+            Expr::InList(i) => {
+                let not = if i.negated { "NOT " } else { "" };
+                match &i.source {
+                    InListSource::ExprList(list) => {
+                        let items: Vec<String> = list.iter().map(Expr::to_sql).collect();
+                        format!("({} {}IN ({}))", i.expr.to_sql(), not, items.join(", "))
+                    }
+                    InListSource::Subquery(_) => "TRUE".to_string(),
+                }
+            }
+            Expr::Case(c) => {
+                let mut s = String::from("CASE");
+                if let Some(op) = &c.operand {
+                    s.push(' ');
+                    s.push_str(&op.to_sql());
+                }
+                for (w, t) in &c.when_clauses {
+                    s.push_str(&format!(" WHEN {} THEN {}", w.to_sql(), t.to_sql()));
+                }
+                if let Some(el) = &c.else_clause {
+                    s.push_str(&format!(" ELSE {}", el.to_sql()));
+                }
+                s.push_str(" END");
+                s
+            }
+            Expr::Wildcard => "*".to_string(),
+            Expr::Parameter(i) => format!("${}", i),
+            Expr::Default => "DEFAULT".to_string(),
+            Expr::Subquery(_) | Expr::Exists(_) | Expr::Window(_) => "TRUE".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -30,6 +30,9 @@ pub enum WalRecordType {
     Checkpoint = 7,
     Clr = 8,
     PageInit = 9,
+    /// Physical page pruning by VACUUM. `redo_data` is a list of little-endian `u16` slot IDs
+    /// that were removed before the page was compacted. Not part of any transaction (txn_id 0).
+    PageVacuum = 10,
 }
 
 impl WalRecordType {
@@ -44,6 +47,7 @@ impl WalRecordType {
             7 => Ok(Self::Checkpoint),
             8 => Ok(Self::Clr),
             9 => Ok(Self::PageInit),
+            10 => Ok(Self::PageVacuum),
             _ => Err(dql_err!(
                 ErrorCode::WalError,
                 "wal_record_type",
@@ -215,6 +219,32 @@ impl WalRecord {
             dirty_pages.insert(page_id, rec_lsn);
         }
         Ok((active_txns, dirty_pages))
+    }
+
+    /// Encode a list of vacuumed `slot_id`s for a `PageVacuum` WAL record.
+    pub fn encode_vacuum_slots(slots: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(slots.len() * 2);
+        for &s in slots {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decode a list of vacuumed `slot_id`s from a `PageVacuum` WAL record.
+    pub fn decode_vacuum_slots(bytes: &[u8]) -> DqlResult<Vec<u16>> {
+        if !bytes.len().is_multiple_of(2) {
+            return Err(dql_err!(
+                ErrorCode::WalError,
+                "wal::decode_vacuum_slots",
+                "odd vacuum payload length {}",
+                bytes.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for i in (0..bytes.len()).step_by(2) {
+            out.push(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+        }
+        Ok(out)
     }
 }
 
@@ -477,7 +507,7 @@ impl WalManager {
                             .or_insert(record.lsn);
                     }
                 }
-                WalRecordType::PageInit => {
+                WalRecordType::PageInit | WalRecordType::PageVacuum => {
                     if record.page_id != 0 {
                         state
                             .dirty_pages
@@ -536,7 +566,8 @@ impl WalManager {
                 WalRecordType::Insert
                 | WalRecordType::Update
                 | WalRecordType::Delete
-                | WalRecordType::Clr => {
+                | WalRecordType::Clr
+                | WalRecordType::PageVacuum => {
                     if rec.page_id == 0 {
                         continue;
                     }
@@ -663,7 +694,8 @@ impl WalManager {
                 WalRecordType::Insert
                 | WalRecordType::Update
                 | WalRecordType::Delete
-                | WalRecordType::Clr => {
+                | WalRecordType::Clr
+                | WalRecordType::PageVacuum => {
                     if rec.page_id == 0 {
                         continue;
                     }
@@ -751,29 +783,63 @@ impl WalManager {
 }
 
 fn apply_redo_to_page(page: &mut SlottedPage, rec: &WalRecord) -> DqlResult<()> {
-    if rec.redo_data.is_empty() {
+    let result = if rec.record_type == WalRecordType::PageVacuum {
+        let slots = WalRecord::decode_vacuum_slots(&rec.redo_data)?;
+        for slot_id in slots {
+            if page.get_slot(slot_id)?.is_some() {
+                page.delete_record(slot_id)?;
+            }
+        }
+        page.compact()
+    } else if rec.redo_data.is_empty() {
         // Empty redo_data represents physical slot deletion (e.g. CLR undoing an Insert).
         if page.get_slot(rec.slot_id)?.is_some() {
-            page.delete_record(rec.slot_id)?;
+            page.delete_record(rec.slot_id)
+        } else {
+            Ok(())
         }
     } else {
         // Full tuple image redo (works for Insert, Update, MVCC Delete xmax patch, and CLR).
-        page.restore_slot(rec.slot_id, &rec.redo_data)?;
-    }
-    Ok(())
+        page.restore_slot(rec.slot_id, &rec.redo_data)
+    };
+    result.map_err(|err| {
+        dql_err!(
+            err.error_code,
+            "wal::redo",
+            "redo failed at LSN {} ({:?}, page {}, slot {}): {}",
+            rec.lsn,
+            rec.record_type,
+            rec.page_id,
+            rec.slot_id,
+            err.message
+        )
+    })
 }
 
 fn apply_undo_to_page(page: &mut SlottedPage, rec: &WalRecord) -> DqlResult<()> {
-    if rec.undo_data.is_empty() {
+    let result = if rec.undo_data.is_empty() {
         // Undo of Insert removes the inserted tuple slot.
         if page.get_slot(rec.slot_id)?.is_some() {
-            page.delete_record(rec.slot_id)?;
+            page.delete_record(rec.slot_id)
+        } else {
+            Ok(())
         }
     } else {
         // Undo of Delete/Update restores the before-image bytes.
-        page.restore_slot(rec.slot_id, &rec.undo_data)?;
-    }
-    Ok(())
+        page.restore_slot(rec.slot_id, &rec.undo_data)
+    };
+    result.map_err(|err| {
+        dql_err!(
+            err.error_code,
+            "wal::undo",
+            "undo failed at LSN {} ({:?}, page {}, slot {}): {}",
+            rec.lsn,
+            rec.record_type,
+            rec.page_id,
+            rec.slot_id,
+            err.message
+        )
+    })
 }
 
 impl Drop for WalManager {

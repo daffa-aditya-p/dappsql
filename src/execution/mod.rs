@@ -643,6 +643,33 @@ pub trait TableDataSource {
         projection: &[usize],
         batch_size: usize,
     ) -> DqlResult<Vec<DataBatch>>;
+
+    fn nextval(&self, name: &str) -> DqlResult<i64> {
+        Err(dql_err!(
+            ErrorCode::Unsupported,
+            "executor::nextval",
+            "sequence '{}' unavailable in this execution context",
+            name
+        ))
+    }
+
+    fn currval(&self, name: &str) -> DqlResult<i64> {
+        Err(dql_err!(
+            ErrorCode::Unsupported,
+            "executor::currval",
+            "sequence '{}' unavailable in this execution context",
+            name
+        ))
+    }
+
+    fn setval(&self, name: &str, _value: i64, _is_called: bool) -> DqlResult<i64> {
+        Err(dql_err!(
+            ErrorCode::Unsupported,
+            "executor::setval",
+            "sequence '{}' unavailable in this execution context",
+            name
+        ))
+    }
 }
 
 /// Execute a `PhysicalPlan` using the Vectorized Batch Engine with default `work_mem`.
@@ -2962,6 +2989,13 @@ pub fn eval_scalar_expr(
 ) -> DqlResult<ScalarValue> {
     match expr {
         BoundExpr::Column(idx) => Ok(batch.columns[*idx].get_scalar(row)),
+        BoundExpr::OuterColumn { depth, col_idx } => Err(dql_err!(
+            ErrorCode::Internal,
+            "executor::outer_column",
+            "unbound correlated outer column reference (depth={}, col={})",
+            depth,
+            col_idx
+        )),
         BoundExpr::Literal(v) => Ok(v.clone()),
         BoundExpr::Wildcard => Ok(ScalarValue::Int64(1)),
         BoundExpr::Unary { op, expr } => {
@@ -3046,6 +3080,78 @@ pub fn eval_scalar_expr(
             for arg in args {
                 vals.push(eval_scalar_expr(arg, batch, row, source, batch_size)?);
             }
+            if name == "NEXTVAL" {
+                let seq_name = vals
+                    .first()
+                    .and_then(|v| match v {
+                        ScalarValue::Text(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::TypeError,
+                            "executor::nextval",
+                            "nextval() expects a text sequence name"
+                        )
+                    })?;
+                return Ok(ScalarValue::Int64(source.nextval(seq_name)?));
+            }
+            if name == "CURRVAL" {
+                let seq_name = vals
+                    .first()
+                    .and_then(|v| match v {
+                        ScalarValue::Text(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::TypeError,
+                            "executor::currval",
+                            "currval() expects a text sequence name"
+                        )
+                    })?;
+                return Ok(ScalarValue::Int64(source.currval(seq_name)?));
+            }
+            if name == "SETVAL" {
+                if vals.len() < 2 || vals.len() > 3 {
+                    return Err(dql_err!(
+                        ErrorCode::TypeError,
+                        "executor::setval",
+                        "setval() expects 2 or 3 arguments (name, value [, is_called])"
+                    ));
+                }
+                let seq_name = match &vals[0] {
+                    ScalarValue::Text(s) => s.as_str(),
+                    _ => {
+                        return Err(dql_err!(
+                            ErrorCode::TypeError,
+                            "executor::setval",
+                            "setval() first argument must be a text sequence name"
+                        ));
+                    }
+                };
+                let new_val = vals[1].as_i64().ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::TypeError,
+                        "executor::setval",
+                        "setval() second argument must be an integer"
+                    )
+                })?;
+                let is_called = match vals.get(2) {
+                    Some(ScalarValue::Bool(b)) => *b,
+                    None => true,
+                    _ => {
+                        return Err(dql_err!(
+                            ErrorCode::TypeError,
+                            "executor::setval",
+                            "setval() third argument must be a boolean"
+                        ));
+                    }
+                };
+                return Ok(ScalarValue::Int64(
+                    source.setval(seq_name, new_val, is_called)?,
+                ));
+            }
             eval_function(name, &vals)
         }
         BoundExpr::Cast { expr, data_type } => {
@@ -3102,10 +3208,14 @@ pub fn eval_scalar_expr(
             negated,
         } => {
             let needle = eval_scalar_expr(expr, batch, row, source, batch_size)?;
+            let sub_batches = eval_subquery_for_row(subquery, batch, row, source, batch_size)?;
+            let sub_rows = flatten_batches(&sub_batches);
+            if sub_rows.is_empty() {
+                return Ok(ScalarValue::Bool(*negated));
+            }
             if needle.is_null() {
                 return Ok(ScalarValue::Null);
             }
-            let sub_rows = flatten_batches(&execute_plan(subquery, source, batch_size)?);
             let mut has_null = false;
             for srow in sub_rows {
                 let cand = srow.into_iter().next().unwrap_or(ScalarValue::Null);
@@ -3122,7 +3232,8 @@ pub fn eval_scalar_expr(
             }
         }
         BoundExpr::ScalarSubquery(subquery) => {
-            let sub_rows = flatten_batches(&execute_plan(subquery, source, batch_size)?);
+            let sub_batches = eval_subquery_for_row(subquery, batch, row, source, batch_size)?;
+            let sub_rows = flatten_batches(&sub_batches);
             if sub_rows.len() > 1 {
                 return Err(dql_err!(
                     ErrorCode::ExecutionError,
@@ -3137,7 +3248,7 @@ pub fn eval_scalar_expr(
                 .unwrap_or(ScalarValue::Null))
         }
         BoundExpr::Exists { subquery, negated } => {
-            let batches = execute_plan(subquery, source, batch_size)?;
+            let batches = eval_subquery_for_row(subquery, batch, row, source, batch_size)?;
             let exists = batches.iter().any(|b| !b.is_empty());
             Ok(ScalarValue::Bool(if *negated { !exists } else { exists }))
         }
@@ -3169,6 +3280,26 @@ pub fn eval_scalar_expr(
                 Ok(ScalarValue::Null)
             }
         }
+    }
+}
+
+fn eval_subquery_for_row(
+    subquery: &PhysicalPlan,
+    batch: &DataBatch,
+    row: usize,
+    source: &dyn TableDataSource,
+    batch_size: usize,
+) -> DqlResult<Vec<DataBatch>> {
+    if subquery.has_outer_refs() {
+        let outer_row: Vec<ScalarValue> = batch
+            .columns
+            .iter()
+            .map(|col| col.get_scalar(row))
+            .collect();
+        let instantiated = subquery.bind_outer_row(&outer_row);
+        execute_plan(&instantiated, source, batch_size)
+    } else {
+        execute_plan(subquery, source, batch_size)
     }
 }
 
@@ -3394,7 +3525,12 @@ fn negate(value: ScalarValue) -> DqlResult<ScalarValue> {
 fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
     match name {
         "VERSION" => Ok(ScalarValue::Text(
-            "DappsQL 0.3.0 (Rust Vectorized MVCC + ARIES + Sharded Engine)".to_string(),
+            concat!(
+                "DappsQL ",
+                env!("CARGO_PKG_VERSION"),
+                " (Rust Vectorized MVCC + ARIES + Sharded Engine)"
+            )
+            .to_string(),
         )),
         "NOW" | "CURRENT_TIMESTAMP" => Ok(ScalarValue::Timestamp(
             SystemTime::now()

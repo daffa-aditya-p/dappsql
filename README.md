@@ -51,7 +51,7 @@ irm https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.ps1 | 
 $env:DAPPSQL_UNINSTALL = "1"; irm https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.ps1 | iex
 ```
 
-**From source** (requires Rust Edition 2024, `rustc 1.85+`):
+**From source** (requires Rust Edition 2024, `rustc 1.88+`):
 
 ```bash
 cargo build --release
@@ -198,10 +198,10 @@ Execution operates on 2048-row columnar `DataBatch` blocks with zero-copy select
 
 | Area | Supported |
 |---|---|
-| Data types | `INT8`/`TINYINT`, `INT16`/`SMALLINT`, `INT32`/`INT`/`SERIAL`, `INT64`/`BIGINT`/`BIGSERIAL`, `FLOAT32`/`REAL`, `FLOAT64`/`DOUBLE`/`NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`JSON`/`JSONB`, `BYTES`/`BYTEA`, `DATE`, `TIMESTAMP`, `UUID`, `VECTOR(n)` (`<->`, `<=>`) |
-| Queries | `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL` joins, `WITH` (CTEs), `UNION`/`INTERSECT`/`EXCEPT`, `IN`/`EXISTS`/scalar/derived subqueries, `GROUP BY`/`HAVING`, `ORDER BY`/`LIMIT`/`OFFSET`, `DISTINCT`, `CASE`, `CAST`, `LIKE`/`ILIKE` |
+| Data types | `INT8`/`TINYINT`, `INT16`/`SMALLINT`/`SMALLSERIAL`, `INT32`/`INT`/`SERIAL`, `INT64`/`BIGINT`/`BIGSERIAL`, `FLOAT32`/`REAL`, `FLOAT64`/`DOUBLE`, `BOOL`, `TEXT`/`VARCHAR`/`JSON`/`JSONB`, `BYTES`/`BYTEA`, `DATE`, `TIMESTAMP`, `UUID`, `VECTOR(n)` (`<->`, `<=>`) |
+| Queries | `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL` joins, `WITH` (CTEs), `UNION`/`INTERSECT`/`EXCEPT`, correlated and uncorrelated `IN`/`EXISTS`/scalar/derived subqueries, `GROUP BY`/`HAVING`, `ORDER BY`/`LIMIT`/`OFFSET`, `DISTINCT`, `CASE`, `CAST`, `LIKE`/`ILIKE`, `nextval`/`currval`/`setval` |
 | Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, partition and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` with `OVER (PARTITION BY ... ORDER BY ...)` |
-| DML & DDL | `CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX`, `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `NOT NULL`, `DEFAULT`, `CHECK`, `INSERT ... ON CONFLICT DO NOTHING`, `UPDATE`, `DELETE`, `RETURNING` |
+| DML & DDL | `CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX`, `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY` (`ON DELETE`/`ON UPDATE` `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), `NOT NULL`, `DEFAULT`, `CHECK` (column and table-level), `INSERT ... ON CONFLICT DO NOTHING`, `UPDATE`, `DELETE`, `RETURNING` |
 | Transactions & ops | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM`, `CHECKPOINT`, `SET`/`SHOW`/`DISCARD`, `dql_catalog.*` system tables |
 
 ## Benchmarks
@@ -254,7 +254,7 @@ When opened with `--data <dir>`, DappsQL writes:
 
 ```text
 <dir>/
-  catalog.bin          atomic catalog snapshot (tables, schemas, indexes, stats)
+  catalog.bin          atomic catalog snapshot (tables, constraints, indexes, sequences)
   pages.db             fixed-size slotted heap pages
   dappsql.wal          write-ahead log with per-record CRC32C
   indexes/<name>.idx   LSN-stamped B+Tree snapshots written on CHECKPOINT
@@ -265,13 +265,13 @@ When opened with `--data <dir>`, DappsQL writes:
 ```text
 src/
   bin/dappsql.rs         CLI (init, serve, repl, exec, status, checkpoint, backup, info, bench)
-  checksum.rs            SSE4.2 / slicing-by-8 CRC32C and FxHashMap
+  checksum.rs            SSE4.2 / ARMv8 / slicing-by-8 CRC32C and FxHashMap
   config.rs              DatabaseConfig and validation
-  catalog.rs             schema metadata, statistics, catalog persistence
-  engine.rs              Database, Session, parallel scan coordinator, DML/DDL
+  catalog.rs             schema metadata, constraints, sequences, catalog v2 persistence
+  engine.rs              Database, Session, parallel scan coordinator, DML/DDL, FK actions
   mvcc.rs                snapshots, CLOG, savepoints, VACUUM horizon
   wal.rs                 WAL writer, group commit, 3-phase ARIES recovery
-  planner.rs             binding, CBO, projection pruning, plan formatting
+  planner.rs             binding, CBO, projection pruning, correlated subqueries, plan formatting
   types.rs               DataType, ScalarValue, CompositeKey, date/time/UUID/vector
   sql/                   UTF-8 lexer, AST, recursive-descent parser
   storage/               SlottedPage, MVCC record codec, DiskPageStore, ShardedBufferPool
@@ -280,6 +280,8 @@ src/
   protocol/              PostgreSQL wire protocol v3 TCP server
 tests/
   integration.rs         end-to-end SQL, MVCC, ARIES recovery, PG wire, CLI, spill sort tests
+  crash_recovery.rs      heavy UPDATE, VACUUM, crash-cycle, and real SIGKILL torture tests
+  correctness.rs         index differential oracle, catalog persistence, FK actions, SERIAL, correlated subqueries
 docs/
   page-format.md         binary page, MVCC tuple, and .idx layout
   wal-format.md          binary WAL record format and ARIES phases
@@ -303,8 +305,9 @@ Detailed format notes live in [docs/page-format.md](docs/page-format.md), [docs/
 - Concurrent readers scale across cores, but write transactions serialize behind an engine-level write gate.
 - `dappsql.wal` grows by append rather than recycling pre-allocated WAL segments, which limits single-statement durable `fsync` write throughput relative to PostgreSQL.
 - B+Tree indexes reside in memory and persist via checkpoint snapshots rather than paging through the buffer pool, so index data must fit in RAM.
+- `NUMERIC`/`DECIMAL` is currently aliased to IEEE-754 `FLOAT64` rather than exact fixed-point decimal arithmetic (planned for v0.4.0).
+- `PgWireServer` uses trust authentication, declines TLS, and decodes extended-query parameters in text format (SCRAM-SHA-256 authentication, binary PG wire parameters for `psycopg3`/`pgx`, and opt-in TLS are planned for v0.4.0). Do not expose it to untrusted networks.
 - Morsel-driven parallelism currently covers sequential scans; hash joins and hash aggregations execute single-threaded over batches.
-- `PgWireServer` uses trust authentication and declines TLS, so it is only suitable for local or trusted networks.
 
 ## Testing
 
@@ -313,3 +316,7 @@ cargo test --release --all-targets
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

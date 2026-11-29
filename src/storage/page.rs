@@ -324,10 +324,61 @@ impl SlottedPage {
     }
 
     /// Deterministic slot insert/overwrite used by ARIES Redo/Undo replay to restore exact `(page_id, slot_id)`.
+    ///
+    /// Replaying a full tuple image onto a slot that is still live (MVCC `xmax` patches, CLRs)
+    /// must not double-count the old payload: if the new image fits in the old extent it is
+    /// overwritten in place, otherwise the old payload is released before space is computed.
     pub fn restore_slot(&mut self, slot_id: u16, record: &[u8]) -> DqlResult<()> {
+        if record.is_empty() || record.len() > u16::MAX as usize {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "slotted_page::restore_slot",
+                "invalid record size {}",
+                record.len()
+            ));
+        }
         let mut header = self.header()?;
-        let needs_grow = slot_id >= header.slot_count;
-        let grow_slots = if needs_grow {
+
+        // Fast path: live slot whose extent can hold the new image -> overwrite in place.
+        if slot_id < header.slot_count {
+            let slot_pos = PAGE_HEADER_SIZE + slot_id as usize * SLOT_SIZE;
+            let offset =
+                u16::from_le_bytes([self.bytes[slot_pos], self.bytes[slot_pos + 1]]) as usize;
+            let old_len =
+                u16::from_le_bytes([self.bytes[slot_pos + 2], self.bytes[slot_pos + 3]]) as usize;
+            if old_len > 0 && record.len() <= old_len && offset + old_len <= self.page_size {
+                self.bytes[offset..offset + record.len()].copy_from_slice(record);
+                self.bytes[slot_pos + 2..slot_pos + 4]
+                    .copy_from_slice(&(record.len() as u16).to_le_bytes());
+                if record.len() < old_len {
+                    header.flags |= PAGE_FLAG_HAS_DEAD_SLOTS;
+                }
+                header.flags &= !PAGE_FLAG_ALL_VISIBLE;
+                write_header(&mut self.bytes, &header);
+                self.checksum_dirty = true;
+                return Ok(());
+            }
+            if old_len > 0 {
+                let avail_after_release = self.free_space()? + old_len;
+                if avail_after_release < record.len() {
+                    return Err(dql_err!(
+                        ErrorCode::StorageError,
+                        "slotted_page::restore_slot",
+                        "insufficient page space during WAL replay (page {}, slot {}, need {}, free {})",
+                        header.page_id,
+                        slot_id,
+                        record.len(),
+                        avail_after_release
+                    ));
+                }
+                // Release the old payload so compaction can reclaim it for the new image.
+                self.bytes[slot_pos..slot_pos + 4].fill(0);
+                header.live_count = header.live_count.saturating_sub(1);
+                write_header(&mut self.bytes, &header);
+            }
+        }
+
+        let grow_slots = if slot_id >= header.slot_count {
             (slot_id - header.slot_count + 1) as usize
         } else {
             0
@@ -336,15 +387,25 @@ impl SlottedPage {
         if self.contiguous_free_space() < required {
             self.compact()?;
             header = self.header()?;
-            if self.contiguous_free_space() < required {
+            // Compaction may trim trailing dead slots, which changes how many must be regrown.
+            let grow_after = if slot_id >= header.slot_count {
+                (slot_id - header.slot_count + 1) as usize
+            } else {
+                0
+            };
+            if self.contiguous_free_space() < record.len() + grow_after * SLOT_SIZE {
                 return Err(dql_err!(
                     ErrorCode::StorageError,
                     "slotted_page::restore_slot",
-                    "insufficient page space during WAL replay"
+                    "insufficient page space during WAL replay (page {}, slot {}, need {}, free {})",
+                    header.page_id,
+                    slot_id,
+                    record.len() + grow_after * SLOT_SIZE,
+                    self.contiguous_free_space()
                 ));
             }
         }
-        if needs_grow {
+        if slot_id >= header.slot_count {
             for s in header.slot_count..=slot_id {
                 let pos = PAGE_HEADER_SIZE + s as usize * SLOT_SIZE;
                 self.bytes[pos..pos + 4].fill(0);
@@ -352,18 +413,18 @@ impl SlottedPage {
             header.slot_count = slot_id + 1;
         }
         let slot_pos = PAGE_HEADER_SIZE + slot_id as usize * SLOT_SIZE;
-        let old_len = u16::from_le_bytes([self.bytes[slot_pos + 2], self.bytes[slot_pos + 3]]);
-
         let data_end = header.free_space_offset as usize;
         let new_start = data_end - record.len();
         self.bytes[new_start..data_end].copy_from_slice(record);
         self.bytes[slot_pos..slot_pos + 2].copy_from_slice(&(new_start as u16).to_le_bytes());
         self.bytes[slot_pos + 2..slot_pos + 4]
             .copy_from_slice(&(record.len() as u16).to_le_bytes());
-        if old_len == 0 {
-            header.live_count += 1;
-        }
+        header.live_count += 1;
         header.free_space_offset = new_start as u16;
+        header.flags &= !PAGE_FLAG_ALL_VISIBLE;
+        if header.live_count < header.slot_count {
+            header.flags |= PAGE_FLAG_HAS_DEAD_SLOTS;
+        }
         write_header(&mut self.bytes, &header);
         self.checksum_dirty = true;
         Ok(())
@@ -655,5 +716,39 @@ mod tests {
         let loaded = SlottedPage::from_bytes(persisted).unwrap();
         assert_eq!(loaded.lsn(), 123_456_789_012);
         assert_eq!(loaded.read_record_slice(s1).unwrap().unwrap(), &[2u8; 60]);
+    }
+
+    #[test]
+    fn restore_slot_on_full_page_overwrites_shrinks_and_grows() {
+        // 256-byte page: 40-byte header -> 216 bytes usable.
+        // 3 slots * 4 bytes = 12 bytes directory -> 204 bytes payload capacity (exact 100% full!).
+        let mut page = SlottedPage::new(9, PageType::Data, 1, 256).unwrap();
+        let s0 = page.insert_record(&[0x11; 68]).unwrap();
+        let s1 = page.insert_record(&[0x22; 68]).unwrap();
+        let s2 = page.insert_record(&[0x33; 68]).unwrap();
+        assert_eq!((s0, s1, s2), (0, 1, 2));
+        assert_eq!(page.contiguous_free_space(), 0);
+        assert_eq!(page.free_space().unwrap(), 0);
+
+        // Same-size overwrite (MVCC xmax patch replay) must succeed in-place with 0 bytes free.
+        page.restore_slot(s1, &[0x44; 68]).unwrap();
+        assert_eq!(page.read_record_slice(s0).unwrap().unwrap(), &[0x11; 68]);
+        assert_eq!(page.read_record_slice(s1).unwrap().unwrap(), &[0x44; 68]);
+        assert_eq!(page.read_record_slice(s2).unwrap().unwrap(), &[0x33; 68]);
+        assert_eq!(page.live_count(), 3);
+
+        // Shrink s1 to 40 bytes, then grow s2 from 68 to 96 bytes (uses the 28 freed bytes after compaction).
+        page.restore_slot(s1, &[0x55; 40]).unwrap();
+        page.restore_slot(s2, &[0x66; 96]).unwrap();
+        assert_eq!(page.read_record_slice(s0).unwrap().unwrap(), &[0x11; 68]);
+        assert_eq!(page.read_record_slice(s1).unwrap().unwrap(), &[0x55; 40]);
+        assert_eq!(page.read_record_slice(s2).unwrap().unwrap(), &[0x66; 96]);
+        assert_eq!(page.live_count(), 3);
+        assert_eq!(page.free_space().unwrap(), 0);
+
+        // Genuinely exceeding total page capacity must return an informative StorageError.
+        let err = page.restore_slot(s2, &[0x77; 97]).unwrap_err();
+        assert_eq!(err.error_code, ErrorCode::StorageError);
+        assert!(err.message.contains("page 9"));
     }
 }

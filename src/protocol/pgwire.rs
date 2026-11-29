@@ -172,7 +172,11 @@ fn handle_connection(stream: TcpStream, db: Database, backend_pid: u32) -> DqlRe
 
     // Send AuthenticationOk + Server Parameters + BackendKeyData + ReadyForQuery
     write_auth_ok(&mut writer)?;
-    write_param_status(&mut writer, "server_version", "16.0 (DappsQL 0.3.0)")?;
+    write_param_status(
+        &mut writer,
+        "server_version",
+        concat!("16.0 (DappsQL ", env!("CARGO_PKG_VERSION"), ")"),
+    )?;
     write_param_status(&mut writer, "server_encoding", "UTF8")?;
     write_param_status(&mut writer, "client_encoding", "UTF8")?;
     write_param_status(&mut writer, "DateStyle", "ISO, MDY")?;
