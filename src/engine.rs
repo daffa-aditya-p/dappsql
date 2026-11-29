@@ -140,6 +140,157 @@ impl QueryResult {
             }
         }
     }
+
+    /// Format result as RFC 4180 CSV with header row.
+    pub fn format_csv(&self) -> String {
+        match self {
+            Self::Explain(text) => text.clone(),
+            Self::Affected {
+                command_tag,
+                rows_affected,
+            } => format!(
+                "command,rows_affected\n{},{}\n",
+                csv_escape(command_tag),
+                rows_affected
+            ),
+            Self::Rows { columns, rows } => {
+                let mut out = String::new();
+                for (i, col) in columns.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&csv_escape(&col.name));
+                }
+                out.push('\n');
+                for row in rows {
+                    for (i, val) in row.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        if !val.is_null() {
+                            out.push_str(&csv_escape(&val.to_string()));
+                        }
+                    }
+                    out.push('\n');
+                }
+                out
+            }
+        }
+    }
+
+    /// Format result as JSON (array of row objects for `Rows`, object for `Affected`/`Explain`).
+    pub fn format_json(&self) -> String {
+        match self {
+            Self::Explain(text) => format!("{{\"plan\":{}}}\n", json_string(text)),
+            Self::Affected {
+                command_tag,
+                rows_affected,
+            } => format!(
+                "{{\"command\":{},\"rows_affected\":{}}}\n",
+                json_string(command_tag),
+                rows_affected
+            ),
+            Self::Rows { columns, rows } => {
+                let mut out = String::from("[\n");
+                for (ri, row) in rows.iter().enumerate() {
+                    out.push_str("  {");
+                    for (ci, col) in columns.iter().enumerate() {
+                        if ci > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&json_string(&col.name));
+                        out.push_str(": ");
+                        let val = row.get(ci).unwrap_or(&ScalarValue::Null);
+                        out.push_str(&scalar_to_json(val));
+                    }
+                    out.push('}');
+                    if ri + 1 < rows.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str("]\n");
+                out
+            }
+        }
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn scalar_to_json(v: &ScalarValue) -> String {
+    match v {
+        ScalarValue::Null => "null".to_string(),
+        ScalarValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        ScalarValue::Int8(n) => n.to_string(),
+        ScalarValue::Int16(n) => n.to_string(),
+        ScalarValue::Int32(n) => n.to_string(),
+        ScalarValue::Int64(n) => n.to_string(),
+        ScalarValue::Float32(f) => {
+            if f.is_finite() {
+                f.to_string()
+            } else {
+                "null".to_string()
+            }
+        }
+        ScalarValue::Float64(f) => {
+            if f.is_finite() {
+                f.to_string()
+            } else {
+                "null".to_string()
+            }
+        }
+        ScalarValue::Vector(vals) => {
+            let mut s = String::from("[");
+            for (i, x) in vals.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                if x.is_finite() {
+                    s.push_str(&x.to_string());
+                } else {
+                    s.push_str("null");
+                }
+            }
+            s.push(']');
+            s
+        }
+        other => json_string(&other.to_string()),
+    }
 }
 
 /// Bounded SQL query plan cache invalidated automatically whenever catalog DDL or ANALYZE bumps `catalog_version`.

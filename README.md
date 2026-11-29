@@ -28,36 +28,81 @@ You can embed it directly as a Rust crate or run it as a standalone TCP server c
     pages.db         indexes/*.idx       dappsql.wal   catalog.bin
 ```
 
-## Quick Start
+## Install
 
-Requires a Rust toolchain with Edition 2024 support (`rustc 1.85+`).
+Quick install on Linux and macOS (downloads a verified prebuilt release binary when available, or compiles from source with Cargo):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.sh | sh
+```
+
+Install system-wide to `/usr/local/bin` or uninstall:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.sh | sh -s -- --system
+curl -fsSL https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.sh | sh -s -- --uninstall
+```
+
+Or build directly from source (requires Rust Edition 2024, `rustc 1.85+`):
 
 ```bash
 cargo build --release
 ```
 
+## Quick Start
+
+DappsQL runs in two modes:
+
+- **Embedded**: linked directly into a Rust process via `dappsql::Database` (similar to SQLite or DuckDB). No socket hop or wire serialization; OLTP point lookups run around 14 us p50.
+- **TCP server**: started via `dappsql serve` using PostgreSQL wire protocol v3 (similar to PostgreSQL or MySQL). Clients in Python, Go, Node.js, or `psql` connect over TCP; OLTP point lookups run around 104 us p50 including network round-trip.
+
 ### CLI
 
 ```bash
+# Initialize a persistent database directory
+dappsql init --data ./mydb
+
+# Start the PostgreSQL-wire TCP server (SIGINT/SIGTERM triggers graceful drain + checkpoint)
+dappsql serve --host 127.0.0.1 --port 5432 --data ./mydb --buffer-pool-mb 256 --workers 4
+
 # Interactive SQL shell (omit --data for in-memory mode)
-./target/release/dappsql repl --data ./mydb
+dappsql repl --data ./mydb
 
-# One-shot SQL execution
-./target/release/dappsql exec "
-  CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL);
-  INSERT INTO users VALUES (1, 'alice'), (2, 'bob');
-  SELECT * FROM users ORDER BY id;
-"
+# One-shot SQL from argument, file (-f), or stdin with table/csv/json output
+dappsql exec --data ./mydb "SELECT 1 + 1 AS two;"
+dappsql exec --data ./mydb -f schema.sql --quiet
+echo "SELECT * FROM users;" | dappsql exec --data ./mydb --format json --quiet
 
-# Start a PostgreSQL wire protocol v3 TCP server
-./target/release/dappsql serve --host 127.0.0.1 --port 5432 --data ./mydb
+# Operational commands
+dappsql status --data ./mydb
+dappsql checkpoint --data ./mydb
+dappsql backup --data ./mydb --out ./mydb_backup
+dappsql info
 
-# Built-in microbenchmarks and 400k-row disk benchmark
-./target/release/dappsql bench
-./target/release/dappsql bench-prod --users 100000 --orders 300000
+# Built-in benchmarks
+dappsql bench
+dappsql bench-prod --users 100000 --orders 300000
 ```
 
-Inside the REPL, `\dt` lists tables, `\d <table>` prints column definitions, `\timing` toggles query timings, and `\q` exits.
+Inside `dappsql repl`, meta-commands include `\dt` (tables), `\di` (indexes), `\d <table>` (describe), `\i <file.sql>` (run file), `\format table|csv|json`, `\timing`, `\checkpoint`, `\status`, `\?`, and `\q`.
+
+CLI flags also fall back to environment variables: `DAPPSQL_DATA`, `DAPPSQL_HOST`, `DAPPSQL_PORT`, `DAPPSQL_BUFFER_POOL_MB`, `DAPPSQL_WORK_MEM_MB`, `DAPPSQL_WORKERS`, and `DAPPSQL_MAX_CONNECTIONS`.
+
+### Docker and systemd
+
+```bash
+docker build -t dappsql .
+docker run -d --name dappsql -p 5432:5432 -v dappsql_data:/var/lib/dappsql dappsql
+```
+
+A hardened systemd unit file is provided at [deploy/dappsql.service](deploy/dappsql.service):
+
+```bash
+sudo cp deploy/dappsql.service /etc/systemd/system/dappsql.service
+sudo useradd --system --home-dir /var/lib/dappsql --shell /usr/sbin/nologin dappsql
+sudo systemctl daemon-reload
+sudo systemctl enable --now dappsql
+```
 
 ### Connecting over PostgreSQL Wire Protocol
 
@@ -211,7 +256,7 @@ When opened with `--data <dir>`, DappsQL writes:
 
 ```text
 src/
-  bin/dappsql.rs         CLI (repl, serve, exec, bench, bench-prod)
+  bin/dappsql.rs         CLI (init, serve, repl, exec, status, checkpoint, backup, info, bench)
   checksum.rs            SSE4.2 / slicing-by-8 CRC32C and FxHashMap
   config.rs              DatabaseConfig and validation
   catalog.rs             schema metadata, statistics, catalog persistence
@@ -226,13 +271,17 @@ src/
   execution/             vectorized operators, window functions, external spill sort
   protocol/              PostgreSQL wire protocol v3 TCP server
 tests/
-  integration.rs         end-to-end SQL, MVCC, ARIES recovery, PG wire, spill sort tests
+  integration.rs         end-to-end SQL, MVCC, ARIES recovery, PG wire, CLI, spill sort tests
 docs/
   page-format.md         binary page, MVCC tuple, and .idx layout
   wal-format.md          binary WAL record format and ARIES phases
   query-trace.md         end-to-end SQL compilation and execution walkthrough
 benchmarks/
   run_production_bench.py  isolated harness against PostgreSQL and MySQL
+deploy/
+  dappsql.service        systemd unit file
+install.sh               POSIX quick installer (prebuilt release or Cargo source fallback)
+Dockerfile               multi-stage container image
 ```
 
 Detailed format notes live in [docs/page-format.md](docs/page-format.md), [docs/wal-format.md](docs/wal-format.md), and [docs/query-trace.md](docs/query-trace.md).

@@ -81,6 +81,18 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     hasher.finalize()
 }
 
+/// Returns true when hardware-accelerated CRC32C instructions are active on this CPU.
+pub fn crc32c_hw_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("sse4.2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Backwards-compatible alias kept for callers expecting `crc32`.
 #[inline]
 pub fn crc32(bytes: &[u8]) -> u32 {

@@ -1,0 +1,28 @@
+[Unit]
+Description=DappsQL Relational Database Server
+Documentation=https://github.com/daffa-aditya-p/dappsql
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dappsql
+Group=dappsql
+StateDirectory=dappsql
+StateDirectoryMode=0750
+ExecStart=/usr/local/bin/dappsql serve --host 127.0.0.1 --port 5432 --data /var/lib/dappsql
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+# Service hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/dappsql
+
+[Install]
+WantedBy=multi-user.target

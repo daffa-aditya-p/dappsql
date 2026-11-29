@@ -63,6 +63,10 @@ impl PgWireServer {
         Arc::clone(&self.shutdown)
     }
 
+    pub fn active_connections(&self) -> u32 {
+        self.active_conns.load(Ordering::Acquire)
+    }
+
     /// Run accept loop until `shutdown` flag is set.
     pub fn serve(&self) -> DqlResult<()> {
         let _ = self.listener.set_nonblocking(true);

@@ -1,83 +1,591 @@
 use std::{
-    env,
-    io::{self, BufRead, Write},
-    time::Instant,
+    collections::HashMap,
+    env, fs,
+    io::{self, BufRead, IsTerminal, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
-use dappsql::{Database, DatabaseConfig, PgWireServer, checksum::crc32c};
+use dappsql::{
+    Database, DatabaseConfig, PgWireServer, QueryResult,
+    checksum::{crc32c, crc32c_hw_available},
+};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Table,
+    Csv,
+    Json,
+}
+
+impl OutputFormat {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "table" => Ok(Self::Table),
+            "csv" => Ok(Self::Csv),
+            "json" => Ok(Self::Json),
+            other => Err(format!(
+                "unsupported format '{}'; expected one of: table, csv, json",
+                other
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Csv => "csv",
+            Self::Json => "json",
+        }
+    }
+}
+
+struct ParsedArgs {
+    flags: HashMap<String, String>,
+    bools: Vec<String>,
+    positionals: Vec<String>,
+}
+
+impl ParsedArgs {
+    fn parse(args: &[String], bool_flags: &[&str], value_flags: &[&str]) -> Result<Self, String> {
+        let mut flags = HashMap::new();
+        let mut bools = Vec::new();
+        let mut positionals = Vec::new();
+        let mut i = 0;
+        let mut after_double_dash = false;
+
+        while i < args.len() {
+            let arg = &args[i];
+            if after_double_dash {
+                positionals.push(arg.clone());
+                i += 1;
+                continue;
+            }
+            if arg == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if arg == "-" {
+                positionals.push(arg.clone());
+                i += 1;
+                continue;
+            }
+
+            if let Some((raw_flag, inline_val)) = arg.split_once('=')
+                && raw_flag.starts_with('-')
+            {
+                let canonical = canonical_flag(raw_flag);
+                if value_flags.contains(&canonical) {
+                    flags.insert(canonical.to_string(), inline_val.to_string());
+                    i += 1;
+                    continue;
+                }
+                return Err(format!("unknown option '{}'", raw_flag));
+            }
+
+            if arg.starts_with('-') {
+                let canonical = canonical_flag(arg);
+                if bool_flags.contains(&canonical) {
+                    bools.push(canonical.to_string());
+                    i += 1;
+                    continue;
+                }
+                if value_flags.contains(&canonical) {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(format!("option '{}' requires a value", arg));
+                    };
+                    flags.insert(canonical.to_string(), val.clone());
+                    i += 2;
+                    continue;
+                }
+                return Err(format!("unknown option '{}'", arg));
+            }
+
+            positionals.push(arg.clone());
+            i += 1;
+        }
+
+        Ok(Self {
+            flags,
+            bools,
+            positionals,
+        })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.bools.iter().any(|b| b == name)
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.flags.get(name).map(String::as_str)
+    }
+
+    fn get_or_env(&self, flag: &str, env_var: &str) -> Option<String> {
+        if let Some(v) = self.get(flag) {
+            return Some(v.to_string());
+        }
+        env::var(env_var).ok().filter(|v| !v.is_empty())
+    }
+}
+
+fn canonical_flag(raw: &str) -> &str {
+    match raw {
+        "-h" => "--help",
+        "-V" => "--version",
+        "-d" => "--data",
+        "-H" => "--host",
+        "-p" => "--port",
+        "-f" => "--file",
+        "-o" => "--out",
+        "-F" => "--format",
+        "-q" => "--quiet",
+        other => other,
+    }
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let cmd = args.get(1).map(String::as_str).unwrap_or("repl");
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        run_repl(&[]);
+        return;
+    };
 
     match cmd {
         "repl" => run_repl(&args[2..]),
         "serve" => run_serve(&args[2..]),
         "exec" => run_exec(&args[2..]),
+        "init" => run_init(&args[2..]),
+        "status" => run_status(&args[2..]),
+        "checkpoint" => run_checkpoint(&args[2..]),
+        "backup" => run_backup(&args[2..]),
+        "info" => run_info(&args[2..]),
         "bench" => run_benchmarks(),
         "bench-prod" => run_prod_benchmark(&args[2..]),
-        "-h" | "--help" | "help" => print_usage(),
+        "version" | "-V" | "--version" => println!("dappsql {}", VERSION),
+        "-h" | "--help" => print_usage(),
+        "help" => print_subcommand_help(args.get(2).map(String::as_str)),
         other => {
-            eprintln!("Unknown command '{}'", other);
-            print_usage();
-            std::process::exit(1);
+            eprintln!("error: unknown command '{}'", other);
+            eprintln!("run 'dappsql --help' for usage");
+            std::process::exit(2);
         }
     }
 }
 
 fn print_usage() {
-    println!("DappsQL 0.3.0 — High-Performance Rust Relational Database Engine");
+    println!("dappsql {}", VERSION);
+    println!("Relational database engine in Rust (MVCC, ARIES WAL, B+Tree, PG wire v3)");
     println!();
     println!("USAGE:");
-    println!("  dappsql repl [--data <dir>]");
-    println!("  dappsql serve [--host 127.0.0.1] [--port 5432] [--data <dir>]");
-    println!("  dappsql exec \"<sql>\" [--data <dir>]");
-    println!("  dappsql bench");
-    println!("  dappsql bench-prod [--users 100000] [--orders 300000] [--data <dir>] [--json]");
+    println!("  dappsql <command> [options]");
+    println!();
+    println!("COMMANDS:");
+    println!("  init         Initialize a persistent database directory");
+    println!("  serve        Start the PostgreSQL wire protocol v3 TCP server");
+    println!("  repl         Start an interactive SQL shell (default if no command)");
+    println!("  exec         Execute SQL from an argument, file (-f), or stdin");
+    println!("  status       Inspect database directory health, tables, indexes, and disk usage");
+    println!("  checkpoint   Flush dirty pages, WAL, and persistent B+Tree index snapshots");
+    println!("  backup       Checkpoint and copy a consistent database snapshot to a directory");
+    println!("  info         Display binary version, CPU/SIMD capabilities, and defaults");
+    println!("  bench        Run built-in in-memory microbenchmarks");
+    println!("  bench-prod   Run 400k-row disk/memory OLTP + OLAP benchmark suite");
+    println!("  version      Print version string");
+    println!("  help [cmd]   Show general or subcommand help");
+    println!();
+    println!("ENVIRONMENT VARIABLES:");
+    println!("  DAPPSQL_DATA             Default data directory (--data)");
+    println!("  DAPPSQL_HOST             Default bind host (--host, default 127.0.0.1)");
+    println!("  DAPPSQL_PORT             Default bind port (--port, default 5432)");
+    println!("  DAPPSQL_BUFFER_POOL_MB   Buffer pool size in MiB (default 128)");
+    println!("  DAPPSQL_WORK_MEM_MB      Sort work memory in MiB (default 64)");
+    println!("  DAPPSQL_WORKERS          Parallel scan workers (0 = auto)");
+    println!("  DAPPSQL_MAX_CONNECTIONS  Max concurrent TCP clients (default 256)");
 }
 
-fn parse_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].as_str())
-}
-
-fn open_db(args: &[String]) -> Database {
-    let config = DatabaseConfig::default();
-    if let Some(dir) = parse_flag(args, "--data") {
-        Database::open(dir, config).unwrap_or_else(|e| {
-            eprintln!("Failed to open database at '{}': {}", dir, e);
-            std::process::exit(1);
-        })
-    } else {
-        Database::open_in_memory_with_config(config).unwrap()
+fn print_subcommand_help(cmd: Option<&str>) {
+    match cmd {
+        None => print_usage(),
+        Some("init") => {
+            println!("USAGE: dappsql init --data <dir> [--force]");
+            println!();
+            println!(
+                "Initialize a persistent database directory with catalog, page store, and WAL."
+            );
+            println!("  -d, --data <dir>   Target database directory (or DAPPSQL_DATA)");
+            println!("      --force        Overwrite an existing initialized database directory");
+        }
+        Some("serve") => {
+            println!("USAGE: dappsql serve [options]");
+            println!();
+            println!("Start a PostgreSQL wire protocol v3 TCP server. Handles SIGINT/SIGTERM");
+            println!("by draining active connections and running a clean CHECKPOINT.");
+            println!();
+            println!("  -H, --host <addr>           Bind address (default 127.0.0.1)");
+            println!("  -p, --port <port>           TCP port (default 5432)");
+            println!(
+                "  -d, --data <dir>            Persistent data directory (in-memory if omitted)"
+            );
+            println!("      --max-connections <n>   Max concurrent client threads (default 256)");
+            println!("      --buffer-pool-mb <mb>   Buffer pool size in MiB (default 128)");
+            println!(
+                "      --work-mem-mb <mb>      External sort memory limit in MiB (default 64)"
+            );
+            println!("      --workers <n>           Parallel scan worker count (0 = auto)");
+            println!(
+                "      --page-size <bytes>     Page size: 4096|8192|16384|32768 (default 8192)"
+            );
+            println!("      --no-fsync              Disable WAL fdatasync on commit");
+            println!("      --pid-file <path>       Write server PID to file and remove on exit");
+        }
+        Some("repl") => {
+            println!("USAGE: dappsql repl [options]");
+            println!();
+            println!(
+                "  -d, --data <dir>           Persistent data directory (in-memory if omitted)"
+            );
+            println!("  -F, --format <fmt>         Output format: table|csv|json (default table)");
+            println!("      --buffer-pool-mb <mb>  Buffer pool size in MiB (default 128)");
+            println!("      --work-mem-mb <mb>     Sort work memory in MiB (default 64)");
+            println!("      --workers <n>          Parallel scan worker count (0 = auto)");
+            println!("      --no-fsync             Disable WAL fdatasync on commit");
+            println!();
+            println!("REPL META-COMMANDS:");
+            println!("  \\dt                  List user tables");
+            println!("  \\di                  List indexes");
+            println!("  \\d <table>           Describe table columns");
+            println!("  \\i <file.sql>        Execute SQL statements from file");
+            println!("  \\format [fmt]        Show or set output format (table|csv|json)");
+            println!("  \\timing              Toggle query timing output");
+            println!("  \\checkpoint          Run CHECKPOINT");
+            println!("  \\status              Show current session and engine status");
+            println!("  \\q                   Quit");
+        }
+        Some("exec") => {
+            println!("USAGE: dappsql exec [<sql> | -f <file.sql>] [options]");
+            println!();
+            println!(
+                "Execute SQL from a positional argument, file, or stdin ('-' or piped stdin)."
+            );
+            println!("  -f, --file <path>          Read SQL script from file");
+            println!(
+                "  -d, --data <dir>           Persistent data directory (in-memory if omitted)"
+            );
+            println!("  -F, --format <fmt>         Output format: table|csv|json (default table)");
+            println!("  -q, --quiet                Suppress timing output on stderr");
+            println!("      --buffer-pool-mb <mb>  Buffer pool size in MiB (default 128)");
+            println!("      --work-mem-mb <mb>     Sort work memory in MiB (default 64)");
+            println!("      --workers <n>          Parallel scan worker count (0 = auto)");
+            println!("      --no-fsync             Disable WAL fdatasync on commit");
+        }
+        Some("status") => {
+            println!("USAGE: dappsql status --data <dir> [--json]");
+            println!();
+            println!(
+                "Open an existing database directory and report tables, indexes, and file sizes."
+            );
+        }
+        Some("checkpoint") => {
+            println!("USAGE: dappsql checkpoint --data <dir>");
+            println!();
+            println!("Flush dirty pages, sync WAL, and persist B+Tree index snapshots.");
+        }
+        Some("backup") => {
+            println!("USAGE: dappsql backup --data <dir> --out <dest> [--force]");
+            println!();
+            println!("Checkpoint the source database and copy a consistent snapshot to <dest>.");
+        }
+        Some("info") => {
+            println!("USAGE: dappsql info [--json]");
+            println!();
+            println!("Print build version, CPU/SIMD CRC32C support, and default engine settings.");
+        }
+        Some("bench") => {
+            println!("USAGE: dappsql bench");
+            println!();
+            println!("Run built-in in-memory CRC32C, B+Tree, OLTP, and OLAP microbenchmarks.");
+        }
+        Some("bench-prod") => {
+            println!(
+                "USAGE: dappsql bench-prod [--users 100000] [--orders 300000] [--data <dir>] [--json]"
+            );
+            println!();
+            println!("Run the 400k-row OLTP + OLAP + checkpoint restart benchmark.");
+        }
+        Some(other) => {
+            eprintln!("error: unknown command '{}'", other);
+            std::process::exit(2);
+        }
     }
 }
 
+fn build_config(parsed: &ParsedArgs) -> Result<DatabaseConfig, String> {
+    let mut cfg = DatabaseConfig::default();
+
+    if let Some(mb_str) = parsed.get_or_env("--buffer-pool-mb", "DAPPSQL_BUFFER_POOL_MB") {
+        let mb: usize = mb_str
+            .parse()
+            .map_err(|_| format!("invalid --buffer-pool-mb '{}'", mb_str))?;
+        if mb == 0 {
+            return Err("--buffer-pool-mb must be >= 1".to_string());
+        }
+        cfg.buffer_pool_size = mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "buffer pool size overflow".to_string())?;
+    }
+
+    if let Some(mb_str) = parsed.get_or_env("--work-mem-mb", "DAPPSQL_WORK_MEM_MB") {
+        let mb: usize = mb_str
+            .parse()
+            .map_err(|_| format!("invalid --work-mem-mb '{}'", mb_str))?;
+        if mb == 0 {
+            return Err("--work-mem-mb must be >= 1".to_string());
+        }
+        cfg.work_mem = mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "work_mem size overflow".to_string())?;
+    }
+
+    if let Some(w_str) = parsed.get_or_env("--workers", "DAPPSQL_WORKERS") {
+        cfg.parallel_workers = w_str
+            .parse()
+            .map_err(|_| format!("invalid --workers '{}'", w_str))?;
+    }
+
+    if let Some(ps_str) = parsed.get("--page-size") {
+        cfg.page_size = ps_str
+            .parse()
+            .map_err(|_| format!("invalid --page-size '{}'", ps_str))?;
+    }
+
+    if let Some(mc_str) = parsed.get_or_env("--max-connections", "DAPPSQL_MAX_CONNECTIONS") {
+        let mc: u32 = mc_str
+            .parse()
+            .map_err(|_| format!("invalid --max-connections '{}'", mc_str))?;
+        if mc == 0 {
+            return Err("--max-connections must be >= 1".to_string());
+        }
+        cfg.max_connections = mc;
+    }
+
+    if parsed.has("--no-fsync") {
+        cfg.wal_sync_on_commit = false;
+    }
+
+    cfg.validate().map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+fn open_db_from_parsed(parsed: &ParsedArgs) -> (Database, Option<PathBuf>) {
+    let config = build_config(parsed).unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+    if let Some(dir) = parsed.get_or_env("--data", "DAPPSQL_DATA") {
+        let path = PathBuf::from(&dir);
+        let db = Database::open(&path, config).unwrap_or_else(|e| {
+            eprintln!("error: failed to open database at '{}': {}", dir, e);
+            std::process::exit(1);
+        });
+        (db, Some(path))
+    } else {
+        let db = Database::open_in_memory_with_config(config).unwrap_or_else(|e| {
+            eprintln!("error: failed to initialize in-memory database: {}", e);
+            std::process::exit(1);
+        });
+        (db, None)
+    }
+}
+
+fn require_existing_data_dir(parsed: &ParsedArgs, cmd: &str) -> PathBuf {
+    let Some(dir) = parsed.get_or_env("--data", "DAPPSQL_DATA") else {
+        eprintln!("error: '{}' requires --data <dir> (or DAPPSQL_DATA)", cmd);
+        std::process::exit(2);
+    };
+    let path = PathBuf::from(&dir);
+    if !path.join("catalog.bin").exists() && !path.join("pages.db").exists() {
+        eprintln!(
+            "error: '{}' does not contain an initialized DappsQL database",
+            path.display()
+        );
+        std::process::exit(1);
+    }
+    path
+}
+
+fn format_result(res: &QueryResult, fmt: OutputFormat) -> String {
+    match fmt {
+        OutputFormat::Table => res.format_table(),
+        OutputFormat::Csv => res.format_csv(),
+        OutputFormat::Json => res.format_json(),
+    }
+}
+
+fn print_result(res: &QueryResult, fmt: OutputFormat) {
+    let out = format_result(res, fmt);
+    print!("{}", out);
+    if !out.ends_with('\n') {
+        println!();
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn run_init(args: &[String]) {
+    let parsed = ParsedArgs::parse(
+        args,
+        &["--help", "--force", "--no-fsync"],
+        &[
+            "--data",
+            "--page-size",
+            "--buffer-pool-mb",
+            "--work-mem-mb",
+            "--workers",
+        ],
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+    if parsed.has("--help") {
+        print_subcommand_help(Some("init"));
+        return;
+    }
+
+    let Some(dir) = parsed.get_or_env("--data", "DAPPSQL_DATA") else {
+        eprintln!("error: 'init' requires --data <dir> (or DAPPSQL_DATA)");
+        std::process::exit(2);
+    };
+    let path = PathBuf::from(&dir);
+    let already_init = path.join("catalog.bin").exists() || path.join("pages.db").exists();
+    if already_init && !parsed.has("--force") {
+        eprintln!(
+            "error: '{}' already contains a database (pass --force to reinitialize)",
+            path.display()
+        );
+        std::process::exit(1);
+    }
+
+    if already_init && parsed.has("--force") {
+        for f in ["catalog.bin", "pages.db", "dappsql.wal"] {
+            let p = path.join(f);
+            if p.exists()
+                && let Err(e) = fs::remove_file(&p)
+            {
+                eprintln!("error: failed to remove '{}': {}", p.display(), e);
+                std::process::exit(1);
+            }
+        }
+        let idx_dir = path.join("indexes");
+        if idx_dir.exists()
+            && let Err(e) = fs::remove_dir_all(&idx_dir)
+        {
+            eprintln!("error: failed to remove '{}': {}", idx_dir.display(), e);
+            std::process::exit(1);
+        }
+    }
+
+    let cfg = build_config(&parsed).unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+
+    let db = Database::open(&path, cfg).unwrap_or_else(|e| {
+        eprintln!("error: failed to initialize '{}': {}", path.display(), e);
+        std::process::exit(1);
+    });
+    db.checkpoint().unwrap_or_else(|e| {
+        eprintln!("error: initial checkpoint failed: {}", e);
+        std::process::exit(1);
+    });
+
+    println!("Initialized DappsQL database at {}", path.display());
+}
+
 fn run_repl(args: &[String]) {
-    let db = open_db(args);
+    let parsed = ParsedArgs::parse(
+        args,
+        &["--help", "--no-fsync"],
+        &[
+            "--data",
+            "--format",
+            "--buffer-pool-mb",
+            "--work-mem-mb",
+            "--workers",
+            "--page-size",
+        ],
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+    if parsed.has("--help") {
+        print_subcommand_help(Some("repl"));
+        return;
+    }
+
+    let mut fmt = match parsed.get("--format") {
+        Some(f) => OutputFormat::parse(f).unwrap_or_else(|e| {
+            eprintln!("error: {}", e);
+            std::process::exit(2);
+        }),
+        None => OutputFormat::Table,
+    };
+
+    let (db, data_dir) = open_db_from_parsed(&parsed);
     let mut session = db.new_session();
     let mut show_timing = true;
+    let interactive = io::stdin().is_terminal();
 
-    println!("DappsQL 0.3.0 (Rust Vectorized MVCC + ARIES Engine)");
-    println!("Type SQL statements ending with ';', or \\dt, \\timing, \\q to quit.");
+    if interactive {
+        let loc = data_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ":memory:".to_string());
+        println!("dappsql {} ({})", VERSION, loc);
+        println!("Type SQL ending with ';', or \\? for commands, \\q to quit.");
+    }
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut buffer = String::new();
 
     loop {
-        let prompt = if buffer.is_empty() {
-            if session.in_transaction() {
-                "dappsql*=# "
+        if interactive {
+            let prompt = if buffer.is_empty() {
+                if session.in_transaction() {
+                    "dappsql*=# "
+                } else {
+                    "dappsql=# "
+                }
             } else {
-                "dappsql=# "
-            }
-        } else {
-            "dappsql-# "
-        };
-        print!("{}", prompt);
-        let _ = stdout.flush();
+                "dappsql-# "
+            };
+            print!("{}", prompt);
+            let _ = stdout.flush();
+        }
 
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
@@ -89,27 +597,116 @@ fn run_repl(args: &[String]) {
             }
         }
         let trimmed = line.trim();
+        if buffer.is_empty() && trimmed.is_empty() {
+            continue;
+        }
         if buffer.is_empty() && trimmed.starts_with('\\') {
             match trimmed {
                 "\\q" | "\\quit" => break,
+                "\\?" | "\\help" => {
+                    println!("  \\dt                  List user tables");
+                    println!("  \\di                  List indexes");
+                    println!("  \\d <table>           Describe table columns");
+                    println!("  \\i <file.sql>        Execute SQL script file");
+                    println!("  \\format [fmt]        Show or switch format (table|csv|json)");
+                    println!("  \\timing              Toggle execution timing");
+                    println!("  \\checkpoint          Flush pages and persist index snapshots");
+                    println!("  \\status              Show session and configuration info");
+                    println!("  \\q                   Exit");
+                }
                 "\\dt" => match session.execute_one("SHOW TABLES;") {
-                    Ok(res) => print!("{}", res.format_table()),
+                    Ok(res) => print_result(&res, fmt),
+                    Err(e) => eprintln!("ERROR: {}", e),
+                },
+                "\\di" => match session.execute_one(
+                    "SELECT name, table_id, index_type, is_unique, is_primary \
+                     FROM dql_catalog.dql_indexes ORDER BY index_id;",
+                ) {
+                    Ok(res) => print_result(&res, fmt),
                     Err(e) => eprintln!("ERROR: {}", e),
                 },
                 "\\timing" => {
                     show_timing = !show_timing;
                     println!("Timing is {}.", if show_timing { "on" } else { "off" });
                 }
-                cmd if cmd.starts_with("\\d ") => {
-                    let tbl = cmd[3..].trim();
-                    match session.execute_one(&format!("DESCRIBE {};", tbl)) {
-                        Ok(res) => print!("{}", res.format_table()),
+                "\\checkpoint" => {
+                    let t0 = Instant::now();
+                    match db.checkpoint() {
+                        Ok(()) => {
+                            println!("CHECKPOINT ({:.2} ms)", t0.elapsed().as_secs_f64() * 1000.0)
+                        }
                         Err(e) => eprintln!("ERROR: {}", e),
                     }
                 }
-                _ => println!(
-                    "Commands: \\dt (tables), \\d <table> (describe), \\timing, \\q (quit)"
-                ),
+                "\\status" => {
+                    let cfg = db.config();
+                    let loc = data_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| ":memory:".to_string());
+                    println!("version:         {}", VERSION);
+                    println!("storage:         {}", loc);
+                    println!(
+                        "transaction:     {}",
+                        if session.in_transaction() {
+                            "open"
+                        } else {
+                            "idle"
+                        }
+                    );
+                    println!("output_format:   {}", fmt.as_str());
+                    println!(
+                        "buffer_pool:     {}",
+                        human_bytes(cfg.buffer_pool_size as u64)
+                    );
+                    println!("work_mem:        {}", human_bytes(cfg.work_mem as u64));
+                    println!("workers:         {}", cfg.effective_workers());
+                    println!("wal_sync:        {}", cfg.wal_sync_on_commit);
+                }
+                "\\format" => {
+                    println!("Output format is '{}'.", fmt.as_str());
+                }
+                cmd if cmd.starts_with("\\format ") => {
+                    let arg = cmd["\\format ".len()..].trim();
+                    match OutputFormat::parse(arg) {
+                        Ok(new_fmt) => {
+                            fmt = new_fmt;
+                            println!("Output format is '{}'.", fmt.as_str());
+                        }
+                        Err(e) => eprintln!("ERROR: {}", e),
+                    }
+                }
+                cmd if cmd.starts_with("\\d ") => {
+                    let tbl = cmd[3..].trim();
+                    match session.execute_one(&format!("DESCRIBE {};", tbl)) {
+                        Ok(res) => print_result(&res, fmt),
+                        Err(e) => eprintln!("ERROR: {}", e),
+                    }
+                }
+                cmd if cmd.starts_with("\\i ") => {
+                    let path = cmd[3..].trim();
+                    match fs::read_to_string(path) {
+                        Ok(script) => {
+                            let start = Instant::now();
+                            match session.execute(&script) {
+                                Ok(results) => {
+                                    for res in results {
+                                        print_result(&res, fmt);
+                                    }
+                                    if show_timing {
+                                        println!(
+                                            "Time: {:.3} ms",
+                                            start.elapsed().as_secs_f64() * 1000.0
+                                        );
+                                    }
+                                }
+                                Err(e) => eprintln!("ERROR: {}", e),
+                            }
+                        }
+                        Err(e) => eprintln!("ERROR: cannot read '{}': {}", path, e),
+                    }
+                }
+                _ => println!("Unknown command '{}'. Type \\? for help.", trimmed),
             }
             continue;
         }
@@ -121,12 +718,9 @@ fn run_repl(args: &[String]) {
             match session.execute(&sql) {
                 Ok(results) => {
                     for res in results {
-                        print!("{}", res.format_table());
-                        if !matches!(res, dappsql::QueryResult::Rows { .. }) {
-                            println!();
-                        }
+                        print_result(&res, fmt);
                     }
-                    if show_timing {
+                    if show_timing && interactive {
                         println!("Time: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
                     }
                 }
@@ -134,43 +728,248 @@ fn run_repl(args: &[String]) {
             }
         }
     }
+
+    if data_dir.is_some() && !session.in_transaction() {
+        let _ = db.checkpoint();
+    }
+}
+
+#[cfg(unix)]
+static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
+    // SAFETY: `handle_shutdown_signal` only stores to a lock-free `AtomicBool` (async-signal-safe).
+    unsafe {
+        signal(SIGINT, handle_shutdown_signal);
+        signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+struct PidFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 fn run_serve(args: &[String]) {
-    let host = parse_flag(args, "--host").unwrap_or("127.0.0.1");
-    let port = parse_flag(args, "--port").unwrap_or("5432");
+    let parsed = ParsedArgs::parse(
+        args,
+        &["--help", "--no-fsync"],
+        &[
+            "--host",
+            "--port",
+            "--data",
+            "--max-connections",
+            "--buffer-pool-mb",
+            "--work-mem-mb",
+            "--workers",
+            "--page-size",
+            "--pid-file",
+        ],
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+    if parsed.has("--help") {
+        print_subcommand_help(Some("serve"));
+        return;
+    }
+
+    let host = parsed
+        .get_or_env("--host", "DAPPSQL_HOST")
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = parsed
+        .get_or_env("--port", "DAPPSQL_PORT")
+        .unwrap_or_else(|| "5432".to_string());
     let addr = format!("{}:{}", host, port);
-    let db = open_db(args);
-    let server = PgWireServer::bind(&addr, db, 128).unwrap_or_else(|e| {
-        eprintln!("Failed to bind {}: {}", addr, e);
+
+    let (db, data_dir) = open_db_from_parsed(&parsed);
+    let max_conns = db.config().max_connections;
+
+    let _pid_guard = if let Some(pid_path) = parsed.get("--pid-file") {
+        let path = PathBuf::from(pid_path);
+        if let Err(e) = fs::write(&path, format!("{}\n", std::process::id())) {
+            eprintln!(
+                "error: failed to write pid file '{}': {}",
+                path.display(),
+                e
+            );
+            std::process::exit(1);
+        }
+        PidFileGuard { path: Some(path) }
+    } else {
+        PidFileGuard { path: None }
+    };
+
+    let server = PgWireServer::bind(&addr, db.clone(), max_conns).unwrap_or_else(|e| {
+        eprintln!("error: failed to bind {}: {}", addr, e);
         std::process::exit(1);
     });
+
+    let server_shutdown = server.shutdown_handle();
+    let stop_watcher = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let watcher_handle = {
+        install_signal_handlers();
+        let flag = Arc::clone(&server_shutdown);
+        let done = Arc::clone(&stop_watcher);
+        Some(thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                if SIGNAL_SHUTDOWN.load(Ordering::SeqCst) {
+                    flag.store(true, Ordering::Release);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }))
+    };
+
+    let cfg = db.config();
+    let loc = data_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| ":memory:".to_string());
+    let crc_mode = if crc32c_hw_available() {
+        "sse4.2"
+    } else {
+        "sw"
+    };
     println!(
-        "DappsQL 0.3.0 PostgreSQL-wire server listening on {}",
-        server.local_addr()
+        "dappsql {} listening on {} (data={}, buffer_pool={}, work_mem={}, workers={}, max_conns={}, fsync={}, crc32c={})",
+        VERSION,
+        server.local_addr(),
+        loc,
+        human_bytes(cfg.buffer_pool_size as u64),
+        human_bytes(cfg.work_mem as u64),
+        cfg.effective_workers(),
+        max_conns,
+        cfg.wal_sync_on_commit,
+        crc_mode
     );
+
     if let Err(e) = server.serve() {
-        eprintln!("Server error: {}", e);
+        stop_watcher.store(true, Ordering::Release);
+        eprintln!("error: server error: {}", e);
         std::process::exit(1);
+    }
+
+    stop_watcher.store(true, Ordering::Release);
+    #[cfg(unix)]
+    if let Some(h) = watcher_handle {
+        let _ = h.join();
+    }
+
+    // Drain active client connections (up to 5s) before final checkpoint.
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while server.active_connections() > 0 && Instant::now() < drain_deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    if data_dir.is_some() {
+        let t0 = Instant::now();
+        match db.checkpoint() {
+            Ok(()) => eprintln!(
+                "dappsql shutdown complete (checkpoint {:.2} ms)",
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+            Err(e) => {
+                eprintln!("error: shutdown checkpoint failed: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
 }
 
 fn run_exec(args: &[String]) {
-    let Some(sql) = args.first() else {
-        eprintln!("Usage: dappsql exec \"<sql>\" [--data <dir>]");
-        std::process::exit(1);
+    let parsed = ParsedArgs::parse(
+        args,
+        &["--help", "--quiet", "--no-fsync"],
+        &[
+            "--data",
+            "--file",
+            "--format",
+            "--buffer-pool-mb",
+            "--work-mem-mb",
+            "--workers",
+            "--page-size",
+        ],
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+    if parsed.has("--help") {
+        print_subcommand_help(Some("exec"));
+        return;
+    }
+
+    let fmt = match parsed.get("--format") {
+        Some(f) => OutputFormat::parse(f).unwrap_or_else(|e| {
+            eprintln!("error: {}", e);
+            std::process::exit(2);
+        }),
+        None => OutputFormat::Table,
     };
-    let db = open_db(&args[1..]);
+    let quiet = parsed.has("--quiet");
+
+    let sql = if let Some(path) = parsed.get("--file") {
+        fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("error: failed to read '{}': {}", path, e);
+            std::process::exit(1);
+        })
+    } else if let Some(pos) = parsed.positionals.first() {
+        if pos == "-" {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf).unwrap_or_else(|e| {
+                eprintln!("error: failed to read stdin: {}", e);
+                std::process::exit(1);
+            });
+            buf
+        } else {
+            pos.clone()
+        }
+    } else if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf).unwrap_or_else(|e| {
+            eprintln!("error: failed to read stdin: {}", e);
+            std::process::exit(1);
+        });
+        buf
+    } else {
+        eprintln!("error: provide SQL string, --file <path>, or pipe SQL via stdin");
+        eprintln!("run 'dappsql help exec' for usage");
+        std::process::exit(2);
+    };
+
+    let (db, _data_dir) = open_db_from_parsed(&parsed);
     let start = Instant::now();
-    match db.execute(sql) {
+    match db.execute(&sql) {
         Ok(results) => {
             for res in results {
-                print!("{}", res.format_table());
-                if !matches!(res, dappsql::QueryResult::Rows { .. }) {
-                    println!();
-                }
+                print_result(&res, fmt);
             }
-            eprintln!("Time: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
+            if !quiet {
+                eprintln!("Time: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
+            }
         }
         Err(e) => {
             eprintln!("ERROR: {}", e);
@@ -179,9 +978,277 @@ fn run_exec(args: &[String]) {
     }
 }
 
+fn dir_files_size(dir: &Path) -> (usize, u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            count += 1;
+            total += meta.len();
+        }
+    }
+    (count, total)
+}
+
+fn file_size_or_zero(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn run_status(args: &[String]) {
+    let parsed = ParsedArgs::parse(args, &["--help", "--json"], &["--data"]).unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+    if parsed.has("--help") {
+        print_subcommand_help(Some("status"));
+        return;
+    }
+
+    let path = require_existing_data_dir(&parsed, "status");
+    let db = Database::open(&path, DatabaseConfig::default()).unwrap_or_else(|e| {
+        eprintln!("error: failed to open '{}': {}", path.display(), e);
+        std::process::exit(1);
+    });
+
+    let tables = db
+        .execute_one("SHOW TABLES;")
+        .and_then(|r| r.into_rows())
+        .map(|r| r.len())
+        .unwrap_or(0);
+    let indexes = db
+        .execute_one("SELECT index_id FROM dql_catalog.dql_indexes;")
+        .and_then(|r| r.into_rows())
+        .map(|r| r.len())
+        .unwrap_or(0);
+
+    let catalog_bytes = file_size_or_zero(&path.join("catalog.bin"));
+    let pages_bytes = file_size_or_zero(&path.join("pages.db"));
+    let wal_bytes = file_size_or_zero(&path.join("dappsql.wal"));
+    let (idx_files, idx_bytes) = dir_files_size(&path.join("indexes"));
+    let total_bytes = catalog_bytes + pages_bytes + wal_bytes + idx_bytes;
+
+    if parsed.has("--json") {
+        println!(
+            "{{\"version\":\"{}\",\"data_dir\":\"{}\",\"tables\":{},\"indexes\":{},\"catalog_bytes\":{},\"pages_bytes\":{},\"wal_bytes\":{},\"index_snapshot_files\":{},\"index_snapshot_bytes\":{},\"total_bytes\":{}}}",
+            VERSION,
+            path.display(),
+            tables,
+            indexes,
+            catalog_bytes,
+            pages_bytes,
+            wal_bytes,
+            idx_files,
+            idx_bytes,
+            total_bytes
+        );
+    } else {
+        println!("data_dir:        {}", path.display());
+        println!("version:         {}", VERSION);
+        println!("user_tables:     {}", tables);
+        println!("indexes:         {}", indexes);
+        println!("catalog.bin:     {}", human_bytes(catalog_bytes));
+        println!("pages.db:        {}", human_bytes(pages_bytes));
+        println!("dappsql.wal:     {}", human_bytes(wal_bytes));
+        println!(
+            "indexes/*.idx:   {} ({} files)",
+            human_bytes(idx_bytes),
+            idx_files
+        );
+        println!("total_disk:      {}", human_bytes(total_bytes));
+    }
+}
+
+fn run_checkpoint(args: &[String]) {
+    let parsed = ParsedArgs::parse(args, &["--help"], &["--data"]).unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+    if parsed.has("--help") {
+        print_subcommand_help(Some("checkpoint"));
+        return;
+    }
+
+    let path = require_existing_data_dir(&parsed, "checkpoint");
+    let db = Database::open(&path, DatabaseConfig::default()).unwrap_or_else(|e| {
+        eprintln!("error: failed to open '{}': {}", path.display(), e);
+        std::process::exit(1);
+    });
+
+    let t0 = Instant::now();
+    db.checkpoint().unwrap_or_else(|e| {
+        eprintln!("error: checkpoint failed: {}", e);
+        std::process::exit(1);
+    });
+    let (idx_files, _) = dir_files_size(&path.join("indexes"));
+    println!(
+        "Checkpoint complete for {} ({} index snapshots, {:.2} ms)",
+        path.display(),
+        idx_files,
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
+fn run_backup(args: &[String]) {
+    let parsed = ParsedArgs::parse(args, &["--help", "--force"], &["--data", "--out"])
+        .unwrap_or_else(|e| {
+            eprintln!("error: {}", e);
+            std::process::exit(2);
+        });
+    if parsed.has("--help") {
+        print_subcommand_help(Some("backup"));
+        return;
+    }
+
+    let src = require_existing_data_dir(&parsed, "backup");
+    let Some(out_str) = parsed.get("--out") else {
+        eprintln!("error: 'backup' requires --out <dest_dir>");
+        std::process::exit(2);
+    };
+    let dst = PathBuf::from(out_str);
+
+    if dst.exists() {
+        let has_entries = fs::read_dir(&dst)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false);
+        if has_entries && !parsed.has("--force") {
+            eprintln!(
+                "error: destination '{}' is not empty (pass --force to overwrite)",
+                dst.display()
+            );
+            std::process::exit(1);
+        }
+    }
+
+    let t0 = Instant::now();
+    // Open and checkpoint source DB so on-disk pages, catalog, WAL, and index snapshots are consistent.
+    {
+        let db = Database::open(&src, DatabaseConfig::default()).unwrap_or_else(|e| {
+            eprintln!("error: failed to open '{}': {}", src.display(), e);
+            std::process::exit(1);
+        });
+        db.checkpoint().unwrap_or_else(|e| {
+            eprintln!("error: checkpoint before backup failed: {}", e);
+            std::process::exit(1);
+        });
+    }
+
+    fs::create_dir_all(&dst).unwrap_or_else(|e| {
+        eprintln!("error: failed to create '{}': {}", dst.display(), e);
+        std::process::exit(1);
+    });
+
+    let mut copied_bytes = 0u64;
+    for name in ["catalog.bin", "pages.db", "dappsql.wal"] {
+        let s = src.join(name);
+        if s.exists() {
+            copied_bytes += fs::copy(&s, dst.join(name)).unwrap_or_else(|e| {
+                eprintln!("error: failed to copy '{}': {}", s.display(), e);
+                std::process::exit(1);
+            });
+        }
+    }
+
+    let src_idx = src.join("indexes");
+    if src_idx.exists() {
+        let dst_idx = dst.join("indexes");
+        fs::create_dir_all(&dst_idx).unwrap_or_else(|e| {
+            eprintln!("error: failed to create '{}': {}", dst_idx.display(), e);
+            std::process::exit(1);
+        });
+        for entry in fs::read_dir(&src_idx)
+            .unwrap_or_else(|e| {
+                eprintln!("error: failed to read '{}': {}", src_idx.display(), e);
+                std::process::exit(1);
+            })
+            .flatten()
+        {
+            let p = entry.path();
+            if p.is_file()
+                && let Some(fname) = p.file_name()
+            {
+                copied_bytes += fs::copy(&p, dst_idx.join(fname)).unwrap_or_else(|e| {
+                    eprintln!("error: failed to copy '{}': {}", p.display(), e);
+                    std::process::exit(1);
+                });
+            }
+        }
+    }
+
+    println!(
+        "Backup complete: {} -> {} ({}, {:.2} ms)",
+        src.display(),
+        dst.display(),
+        human_bytes(copied_bytes),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
+fn run_info(args: &[String]) {
+    let parsed = ParsedArgs::parse(args, &["--help", "--json"], &[]).unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+    if parsed.has("--help") {
+        print_subcommand_help(Some("info"));
+        return;
+    }
+
+    let cfg = DatabaseConfig::default();
+    let workers = cfg.effective_workers();
+    let crc_hw = crc32c_hw_available();
+
+    if parsed.has("--json") {
+        println!(
+            "{{\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu_cores\":{},\"crc32c_hw\":{},\"default_page_size\":{},\"default_buffer_pool_bytes\":{},\"default_buffer_pool_shards\":{},\"default_work_mem_bytes\":{},\"default_vector_batch_size\":{}}}",
+            VERSION,
+            env::consts::OS,
+            env::consts::ARCH,
+            workers,
+            crc_hw,
+            cfg.page_size,
+            cfg.buffer_pool_size,
+            cfg.buffer_pool_shards,
+            cfg.work_mem,
+            cfg.vector_batch_size
+        );
+    } else {
+        println!("version:            {}", VERSION);
+        println!(
+            "platform:           {}/{}",
+            env::consts::OS,
+            env::consts::ARCH
+        );
+        println!("cpu_cores:          {}", workers);
+        println!(
+            "crc32c:             {}",
+            if crc_hw {
+                "hardware (SSE4.2)"
+            } else {
+                "software (slicing-by-8)"
+            }
+        );
+        println!("default_page_size:  {} B", cfg.page_size);
+        println!(
+            "default_buf_pool:   {} ({} shards)",
+            human_bytes(cfg.buffer_pool_size as u64),
+            cfg.buffer_pool_shards
+        );
+        println!("default_work_mem:   {}", human_bytes(cfg.work_mem as u64));
+        println!("vector_batch_size:  {} rows", cfg.vector_batch_size);
+    }
+}
+
 fn run_benchmarks() {
     println!("==================================================================");
-    println!("  DappsQL 0.3.0 Performance Benchmark Suite (Rust Vectorized)");
+    println!(
+        "  DappsQL {} Performance Benchmark Suite (Rust Vectorized)",
+        VERSION
+    );
     println!("==================================================================");
 
     // 1. Hardware CRC32C Throughput
@@ -202,7 +1269,7 @@ fn run_benchmarks() {
         acc
     );
 
-    // 2. Bulk Insert 50,000 rows into indexed table (in-memory MVCC + SlottedPage + B+Tree)
+    // 2. Bulk Insert into indexed tables (in-memory MVCC + SlottedPage + B+Tree)
     let db = Database::open_in_memory().unwrap();
     db.execute(
         "CREATE TABLE users (id INT PRIMARY KEY, region INT NOT NULL, name TEXT NOT NULL, balance DOUBLE NOT NULL);
@@ -269,7 +1336,7 @@ fn run_benchmarks() {
         n_orders as f64 / dt
     );
 
-    // 3. OLTP Point Lookup via B+Tree IndexScan (10,000 queries)
+    // 3. OLTP Point Lookup via B+Tree IndexScan
     let lookups = 5_000;
     let t0 = Instant::now();
     for i in 1..=lookups {
@@ -343,14 +1410,30 @@ fn run_benchmarks() {
 }
 
 fn run_prod_benchmark(args: &[String]) {
-    let n_users: usize = parse_flag(args, "--users")
+    let parsed = ParsedArgs::parse(
+        args,
+        &["--help", "--json"],
+        &["--users", "--orders", "--data"],
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
+        std::process::exit(2);
+    });
+    if parsed.has("--help") {
+        print_subcommand_help(Some("bench-prod"));
+        return;
+    }
+
+    let n_users: usize = parsed
+        .get("--users")
         .and_then(|s| s.parse().ok())
         .unwrap_or(100_000);
-    let n_orders: usize = parse_flag(args, "--orders")
+    let n_orders: usize = parsed
+        .get("--orders")
         .and_then(|s| s.parse().ok())
         .unwrap_or(300_000);
-    let json_mode = args.iter().any(|a| a == "--json");
-    let data_dir = parse_flag(args, "--data").map(str::to_string);
+    let json_mode = parsed.has("--json");
+    let data_dir = parsed.get("--data").map(str::to_string);
 
     let cfg = DatabaseConfig::default();
     let db = match &data_dir {
@@ -559,7 +1642,7 @@ fn run_prod_benchmark(args: &[String]) {
     win_ms.sort_by(|a, b| a.total_cmp(b));
     let win_med = win_ms[win_ms.len() / 2];
 
-    // 9. Clean Checkpoint & Cold Restart (Persistent B+Tree `.idx` reload!)
+    // 9. Clean Checkpoint & Cold Restart (Persistent B+Tree `.idx` reload)
     let restart_ms = if let Some(dir) = &data_dir {
         sess.execute("CHECKPOINT;").unwrap();
         drop(sess);

@@ -889,3 +889,145 @@ fn session_set_show_discard_and_indexed_dml_update() {
         .unwrap_err();
     assert_eq!(fk_err.error_code, ErrorCode::ConstraintViolation);
 }
+
+#[test]
+fn cli_end_to_end_init_exec_status_backup_and_formats() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_dappsql");
+    let root = temp_dir("cli_e2e");
+    let data_dir = root.join("db");
+    let backup_dir = root.join("db_backup");
+    let script_path = root.join("seed.sql");
+
+    // 1. version & info --json
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("dappsql"));
+
+    let info = Command::new(bin).args(["info", "--json"]).output().unwrap();
+    assert!(info.status.success());
+    let info_out = String::from_utf8_lossy(&info.stdout);
+    assert!(info_out.contains("\"cpu_cores\":"));
+    assert!(info_out.contains("\"crc32c_hw\":"));
+
+    // 2. init
+    let init = Command::new(bin)
+        .args(["init", "--data", data_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init failed: {:?}", init);
+    assert!(data_dir.join("catalog.bin").exists());
+
+    // 3. exec from file (-f)
+    std::fs::write(
+        &script_path,
+        "CREATE TABLE items (id INT PRIMARY KEY, label TEXT, price DOUBLE);
+         CREATE INDEX idx_items_price ON items (price);
+         INSERT INTO items VALUES (1, 'alpha, \"one\"', 12.5), (2, NULL, 25.0);",
+    )
+    .unwrap();
+    let seed = Command::new(bin)
+        .args([
+            "exec",
+            "--data",
+            data_dir.to_str().unwrap(),
+            "-f",
+            script_path.to_str().unwrap(),
+            "--quiet",
+        ])
+        .output()
+        .unwrap();
+    assert!(seed.status.success(), "seed failed: {:?}", seed);
+
+    // 4. exec from stdin with --format csv and --format json
+    let mut child = Command::new(bin)
+        .args([
+            "exec",
+            "--data",
+            data_dir.to_str().unwrap(),
+            "--format",
+            "csv",
+            "--quiet",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"SELECT id, label, price FROM items ORDER BY id;")
+        .unwrap();
+    let csv_out = child.wait_with_output().unwrap();
+    assert!(csv_out.status.success());
+    let csv_str = String::from_utf8_lossy(&csv_out.stdout);
+    assert!(csv_str.contains("id,label,price"));
+    assert!(csv_str.contains("1,\"alpha, \"\"one\"\"\",12.5"));
+    assert!(csv_str.contains("2,,25"));
+
+    let json = Command::new(bin)
+        .args([
+            "exec",
+            "--data",
+            data_dir.to_str().unwrap(),
+            "--format",
+            "json",
+            "--quiet",
+            "SELECT id, label, price FROM items ORDER BY id;",
+        ])
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let json_str = String::from_utf8_lossy(&json.stdout);
+    assert!(json_str.contains("\"id\": 1"));
+    assert!(json_str.contains("\"label\": null"));
+
+    // 5. checkpoint, status --json, and backup
+    let ckpt = Command::new(bin)
+        .args(["checkpoint", "--data", data_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ckpt.status.success());
+
+    let status = Command::new(bin)
+        .args(["status", "--data", data_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let st_str = String::from_utf8_lossy(&status.stdout);
+    assert!(st_str.contains("\"tables\":1"));
+    assert!(st_str.contains("\"indexes\":2"));
+
+    let backup = Command::new(bin)
+        .args([
+            "backup",
+            "--data",
+            data_dir.to_str().unwrap(),
+            "--out",
+            backup_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(backup.status.success(), "backup failed: {:?}", backup);
+
+    // Verify backed-up database opens cleanly and serves identical rows
+    let verify = Command::new(bin)
+        .args([
+            "exec",
+            "--data",
+            backup_dir.to_str().unwrap(),
+            "--format",
+            "json",
+            "--quiet",
+            "SELECT COUNT(*) AS cnt FROM items;",
+        ])
+        .output()
+        .unwrap();
+    assert!(verify.status.success());
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("\"cnt\": 2"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
