@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -877,17 +877,16 @@ fn read_valid_records_and_repair(path: &Path) -> DqlResult<(Vec<WalRecord>, usiz
         })?;
         return Ok((Vec::new(), 0));
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|err| dql_err!(ErrorCode::WalError, "wal::read_all", "open failed: {}", err))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|err| dql_err!(ErrorCode::WalError, "wal::read_all", "seek failed: {}", err))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|err| dql_err!(ErrorCode::WalError, "wal::read_all", "read failed: {}", err))?;
+    let bytes = {
+        let mut file = File::open(path).map_err(|err| {
+            dql_err!(ErrorCode::WalError, "wal::read_all", "open failed: {}", err)
+        })?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).map_err(|err| {
+            dql_err!(ErrorCode::WalError, "wal::read_all", "read failed: {}", err)
+        })?;
+        buf
+    };
 
     let mut records = Vec::new();
     let mut offset = 0usize;
@@ -900,8 +899,10 @@ fn read_valid_records_and_repair(path: &Path) -> DqlResult<(Vec<WalRecord>, usiz
             Err(_) => {
                 // Torn tail write from an abrupt crash: truncate file to last valid record boundary.
                 let truncated = bytes.len() - offset;
-                let _ = file.set_len(offset as u64);
-                let _ = file.sync_data();
+                if let Ok(file) = OpenOptions::new().write(true).truncate(false).open(path) {
+                    let _ = file.set_len(offset as u64);
+                    let _ = file.sync_data();
+                }
                 return Ok((records, truncated));
             }
         }

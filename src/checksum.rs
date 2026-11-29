@@ -63,6 +63,14 @@ impl Crc32cHasher {
                 return;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("crc") {
+                // SAFETY: runtime-verified ARMv8 CRC instruction availability.
+                self.state = unsafe { crc32c_hw_aarch64(self.state, bytes) };
+                return;
+            }
+        }
         self.state = crc32c_sw_slice8(self.state, bytes);
     }
 
@@ -72,8 +80,8 @@ impl Crc32cHasher {
     }
 }
 
-/// Compute CRC32C checksum over a byte slice using SSE4.2 hardware acceleration when available,
-/// falling back to slicing-by-8 software lookup tables.
+/// Compute CRC32C checksum over a byte slice using hardware acceleration (x86_64 SSE4.2 or
+/// AArch64 ARMv8 CRC) when available, falling back to slicing-by-8 software lookup tables.
 #[inline]
 pub fn crc32c(bytes: &[u8]) -> u32 {
     let mut hasher = Crc32cHasher::new();
@@ -87,10 +95,31 @@ pub fn crc32c_hw_available() -> bool {
     {
         std::is_x86_feature_detected!("sse4.2")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("crc")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
+}
+
+/// Human-readable name of the active CRC32C implementation on this CPU.
+pub fn crc32c_backend_name() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sse4.2") {
+            return "hardware (SSE4.2)";
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            return "hardware (ARMv8 CRC)";
+        }
+    }
+    "software (slicing-by-8)"
 }
 
 /// Backwards-compatible alias kept for callers expecting `crc32`.
@@ -135,6 +164,23 @@ unsafe fn crc32c_hw_x86_64(mut crc: u32, mut bytes: &[u8]) -> u32 {
     crc = crc64 as u32;
     for &b in bytes {
         crc = _mm_crc32_u8(crc, b);
+    }
+    crc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_hw_aarch64(mut crc: u32, mut bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd};
+    while bytes.len() >= 8 {
+        let chunk = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        crc = __crc32cd(crc, chunk);
+        bytes = &bytes[8..];
+    }
+    for &b in bytes {
+        crc = __crc32cb(crc, b);
     }
     crc
 }

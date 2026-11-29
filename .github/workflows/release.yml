@@ -4,24 +4,53 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.3.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build:
+    name: Build (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
+            archive: tar.gz
+            bin: dappsql
+            native_test: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin: dappsql
+            native_test: true
           - target: x86_64-apple-darwin
             os: macos-latest
+            archive: tar.gz
+            bin: dappsql
+            native_test: false
           - target: aarch64-apple-darwin
             os: macos-latest
+            archive: tar.gz
+            bin: dappsql
+            native_test: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: dappsql.exe
+            native_test: true
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            archive: zip
+            bin: dappsql.exe
+            native_test: true
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -31,23 +60,44 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Build release binary
         run: cargo build --release --bin dappsql --target ${{ matrix.target }}
-      - name: Package tarball
+      - name: Smoke test binary
+        if: matrix.native_test
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          "./target/${{ matrix.target }}/release/${{ matrix.bin }}" --version
+          "./target/${{ matrix.target }}/release/${{ matrix.bin }}" info
+      - name: Package Unix tarball
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
           ARCHIVE="dappsql-${TAG}-${{ matrix.target }}.tar.gz"
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/dappsql" dist/dappsql
-          chmod 755 dist/dappsql
-          tar -czf "${ARCHIVE}" -C dist dappsql
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          chmod 755 "dist/${{ matrix.bin }}"
+          tar -czf "${ARCHIVE}" -C dist "${{ matrix.bin }}"
+      - name: Package Windows zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $archive = "dappsql-$($env:TAG)-${{ matrix.target }}.zip"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath $archive -Force
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dappsql-*.tar.gz
+          path: |
+            dappsql-*.tar.gz
+            dappsql-*.zip
 
   publish:
+    name: Publish GitHub Release
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -56,12 +106,17 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
-          sha256sum dappsql-*.tar.gz > SHA256SUMS
+          sha256sum dappsql-*.tar.gz dappsql-*.zip > SHA256SUMS
           cat SHA256SUMS
-      - name: Create GitHub Release
+      - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" artifacts/dappsql-*.tar.gz artifacts/SHA256SUMS \
-            --title "DappsQL ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/dappsql-*.tar.gz artifacts/dappsql-*.zip artifacts/SHA256SUMS --clobber
+          else
+            gh release create "${TAG}" artifacts/dappsql-*.tar.gz artifacts/dappsql-*.zip artifacts/SHA256SUMS \
+              --title "DappsQL ${TAG}" \
+              --generate-notes
+          fi

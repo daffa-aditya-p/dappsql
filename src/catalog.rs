@@ -276,7 +276,7 @@ impl Catalog {
                 dql_err!(ErrorCode::IoError, "catalog::save", "fsync failed: {}", e)
             })?;
         }
-        std::fs::rename(&tmp, path)
+        crate::storage::disk::replace_file_atomic(&tmp, path)
             .map_err(|e| dql_err!(ErrorCode::IoError, "catalog::save", "rename failed: {}", e))?;
         Ok(())
     }

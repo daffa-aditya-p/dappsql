@@ -30,20 +30,28 @@ You can embed it directly as a Rust crate or run it as a standalone TCP server c
 
 ## Install
 
-Quick install on Linux and macOS (downloads a verified prebuilt release binary when available, or compiles from source with Cargo):
+Prebuilt binaries and source builds are supported on Linux, macOS, and Windows (`x86_64` and `aarch64`). Each installer downloads a SHA256-verified release archive when available and falls back to building from source with Cargo otherwise.
+
+**Linux and macOS:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.sh | sh
-```
 
-Install system-wide to `/usr/local/bin` or uninstall:
-
-```bash
+# System-wide (/usr/local/bin) or uninstall
 curl -fsSL https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.sh | sh -s -- --system
 curl -fsSL https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.sh | sh -s -- --uninstall
 ```
 
-Or build directly from source (requires Rust Edition 2024, `rustc 1.85+`):
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.ps1 | iex
+
+# Uninstall
+$env:DAPPSQL_UNINSTALL = "1"; irm https://raw.githubusercontent.com/daffa-aditya-p/dappsql/main/install.ps1 | iex
+```
+
+**From source** (requires Rust Edition 2024, `rustc 1.85+`):
 
 ```bash
 cargo build --release
@@ -148,13 +156,13 @@ fn main() -> DqlResult<()> {
 
 ### Storage and Buffer Pool
 
-Heap tables are stored as fixed-size slotted pages (default 8 KiB) with a 40-byte little-endian header containing the 64-bit page LSN and a CRC32C checksum. Checksums dispatch at runtime to x86_64 SSE4.2 (`_mm_crc32_u64`) and fall back to a slicing-by-8 implementation elsewhere.
+Heap tables are stored as fixed-size slotted pages (default 8 KiB) with a 40-byte little-endian header containing the 64-bit page LSN and a CRC32C checksum. Checksums dispatch at runtime to x86_64 SSE4.2 (`_mm_crc32_u64`) or AArch64 ARMv8 CRC (`__crc32cd`), falling back to slicing-by-8 elsewhere.
 
 Deleted slots are tombstoned and reused on later inserts. When a page runs out of contiguous free space despite having fragmented dead space, `SlottedPage::compact` packs live tuples in place without changing existing `slot_id` indices, keeping B+Tree `(page_id, slot_id)` pointers intact.
 
 Each tuple begins with a 24-byte MVCC header (`xmin`, `xmax`, `cmin`, `cmax`). Scans check visibility from those 24 bytes before touching the payload, and `RecordSchema::decode_projected_cols` skips columns that the query does not need.
 
-`ShardedBufferPool` partitions frames across 32 independent `RwLock` shards backed by positional `pread`/`pwrite` I/O (`DiskPageStore`). Resident cache hits update `AtomicU64` LRU-2 timestamps under shared read locks so concurrent readers do not serialize on a single pool latch.
+`ShardedBufferPool` partitions frames across 32 independent `RwLock` shards backed by positional I/O (`pread`/`pwrite` on Unix, Win32 `seek_read`/`seek_write` on Windows) in `DiskPageStore`. Resident cache hits update `AtomicU64` LRU-2 timestamps under shared read locks so concurrent readers do not serialize on a single pool latch.
 
 ### WAL and Crash Recovery
 
@@ -280,7 +288,11 @@ benchmarks/
   run_production_bench.py  isolated harness against PostgreSQL and MySQL
 deploy/
   dappsql.service        systemd unit file
-install.sh               POSIX quick installer (prebuilt release or Cargo source fallback)
+.github/workflows/
+  ci.yml                 multi-OS CI (Linux, macOS, Windows on x86_64 and ARM64)
+  release.yml            6-target release builds + SHA256SUMS on v* tags
+install.sh               Linux/macOS quick installer (prebuilt or Cargo fallback)
+install.ps1              Windows PowerShell quick installer (prebuilt or Cargo fallback)
 Dockerfile               multi-stage container image
 ```
 

@@ -8,11 +8,20 @@ use std::{
 use dappsql::{Database, DatabaseConfig, ErrorCode, PgWireServer, QueryResult, ScalarValue};
 
 fn temp_dir(prefix: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("dappsql_it_{}_{}", prefix, stamp))
+    std::env::temp_dir().join(format!(
+        "dappsql_it_{}_{}_{}_{}",
+        prefix,
+        std::process::id(),
+        seq,
+        stamp
+    ))
 }
 
 #[test]

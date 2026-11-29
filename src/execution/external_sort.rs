@@ -199,7 +199,8 @@ pub(crate) fn execute_sort(
         out_batches.push(DataBatch::from_rows(schema, &current_chunk));
     }
 
-    // `spill_files` are automatically unlinked by `TempRunFile::drop`.
+    // Close all run file handles before `TempRunFile::drop` unlinks temp files (required on Windows).
+    drop(readers);
     Ok(out_batches)
 }
 

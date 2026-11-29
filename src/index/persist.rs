@@ -82,7 +82,7 @@ pub fn save_btree_index(
             )
         })?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
+    crate::storage::disk::replace_file_atomic(&tmp, path).map_err(|e| {
         dql_err!(
             ErrorCode::IoError,
             "index_persist::save",

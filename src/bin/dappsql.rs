@@ -13,7 +13,7 @@ use std::{
 
 use dappsql::{
     Database, DatabaseConfig, PgWireServer, QueryResult,
-    checksum::{crc32c, crc32c_hw_available},
+    checksum::{crc32c, crc32c_backend_name, crc32c_hw_available},
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -734,7 +734,7 @@ fn run_repl(args: &[String]) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
@@ -754,6 +754,32 @@ fn install_signal_handlers() {
     unsafe {
         signal(SIGINT, handle_shutdown_signal);
         signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_console_ctrl(ctrl_type: u32) -> i32 {
+    // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2),
+    // CTRL_LOGOFF_EVENT (5), CTRL_SHUTDOWN_EVENT (6)
+    if matches!(ctrl_type, 0 | 1 | 2 | 5 | 6) {
+        SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+fn install_signal_handlers() {
+    type CtrlHandlerRoutine = unsafe extern "system" fn(u32) -> i32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<CtrlHandlerRoutine>, add: i32) -> i32;
+    }
+    SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
+    // SAFETY: `handle_console_ctrl` only stores to a lock-free `AtomicBool` and returns 1/0.
+    unsafe {
+        SetConsoleCtrlHandler(Some(handle_console_ctrl), 1);
     }
 }
 
@@ -827,7 +853,7 @@ fn run_serve(args: &[String]) {
 
     let server_shutdown = server.shutdown_handle();
     let stop_watcher = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let watcher_handle = {
         install_signal_handlers();
         let flag = Arc::clone(&server_shutdown);
@@ -842,17 +868,14 @@ fn run_serve(args: &[String]) {
             }
         }))
     };
+    #[cfg(not(any(unix, windows)))]
+    let _ = &server_shutdown;
 
     let cfg = db.config();
     let loc = data_dir
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| ":memory:".to_string());
-    let crc_mode = if crc32c_hw_available() {
-        "sse4.2"
-    } else {
-        "sw"
-    };
     println!(
         "dappsql {} listening on {} (data={}, buffer_pool={}, work_mem={}, workers={}, max_conns={}, fsync={}, crc32c={})",
         VERSION,
@@ -863,7 +886,7 @@ fn run_serve(args: &[String]) {
         cfg.effective_workers(),
         max_conns,
         cfg.wal_sync_on_commit,
-        crc_mode
+        crc32c_backend_name()
     );
 
     if let Err(e) = server.serve() {
@@ -873,7 +896,7 @@ fn run_serve(args: &[String]) {
     }
 
     stop_watcher.store(true, Ordering::Release);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(h) = watcher_handle {
         let _ = h.join();
     }
@@ -999,6 +1022,22 @@ fn file_size_or_zero(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn run_status(args: &[String]) {
     let parsed = ParsedArgs::parse(args, &["--help", "--json"], &["--data"]).unwrap_or_else(|e| {
         eprintln!("error: {}", e);
@@ -1033,10 +1072,11 @@ fn run_status(args: &[String]) {
     let total_bytes = catalog_bytes + pages_bytes + wal_bytes + idx_bytes;
 
     if parsed.has("--json") {
+        let escaped_dir = json_escape(&path.display().to_string());
         println!(
             "{{\"version\":\"{}\",\"data_dir\":\"{}\",\"tables\":{},\"indexes\":{},\"catalog_bytes\":{},\"pages_bytes\":{},\"wal_bytes\":{},\"index_snapshot_files\":{},\"index_snapshot_bytes\":{},\"total_bytes\":{}}}",
             VERSION,
-            path.display(),
+            escaped_dir,
             tables,
             indexes,
             catalog_bytes,
@@ -1224,14 +1264,7 @@ fn run_info(args: &[String]) {
             env::consts::ARCH
         );
         println!("cpu_cores:          {}", workers);
-        println!(
-            "crc32c:             {}",
-            if crc_hw {
-                "hardware (SSE4.2)"
-            } else {
-                "software (slicing-by-8)"
-            }
-        );
+        println!("crc32c:             {}", crc32c_backend_name());
         println!("default_page_size:  {} B", cfg.page_size);
         println!(
             "default_buf_pool:   {} ({} shards)",
