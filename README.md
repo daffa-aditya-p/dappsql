@@ -1,76 +1,254 @@
 # DappsQL
 
-A high-performance, zero-dependency ACID Relational Database Management System (RDBMS) written in pure Rust (Edition 2024).
+DappsQL is a relational database engine written in pure Rust (`std` only, zero external crates). It implements slotted-page storage, a sharded buffer pool, MVCC snapshot isolation, 3-phase ARIES crash recovery, persistent B+Tree indexes, a cost-based query planner, vectorized parallel execution, and a PostgreSQL wire protocol v3 server.
 
-## Architecture Overview (v0.3.0)
+You can embed it directly as a Rust crate or run it as a standalone TCP server compatible with `psql`, `psycopg2`, and other standard Postgres clients.
 
-DappsQL v0.3.0 integrates a full production-grade relational storage, concurrency, optimizer, and vectorized execution engine with **zero external crates**:
+## Architecture
 
-- **Hardware-Accelerated Checksums & Fast Hashing (`src/checksum.rs`)**
-  - Runtime-detected x86_64 SSE4.2 hardware CRC32C (`_mm_crc32_u64`) with slicing-by-8 software fallback (~6.5 GB/s) and zero-allocation streaming verification.
-  - Fast `FxHashMap` / `FxHashSet` for joins, aggregates, distinct, query plan caching, and sharded buffer page tables.
-- **Sharded Buffer Pool & Persistent Slotted-Page Storage (`src/storage/`)**
-  - **32-Shard `ShardedBufferPool`** (`src/storage/sharded_buffer.rs`): independent shard `RwLock`s + lock-free `AtomicU64` LRU-2 timestamps on resident cache hits so concurrent multi-core reads never take write locks.
-  - Lock-free positional disk I/O (`pread`/`pwrite` + `fdatasync`) via `DiskPageStore` alongside `MemoryPageStore`.
-  - 40-byte slotted page headers with full 64-bit WAL LSNs, zero-copy record slices, dead-slot reuse, and slot-preserving in-place `compact()`.
-  - 24-byte MVCC tuple headers (`xmin`, `xmax`, `cmin`, `cmax`) with O(1) header checks and zero-allocation projected columnar decoding (`RecordSchema::decode_projected_cols()`).
-- **Full 3-Phase ARIES WAL & Persistent Disk-Backed B+Tree Indexes (`src/wal.rs`, `src/index/`)**
-  - Async buffered WAL appends with coalesced group-commit `fdatasync` on `COMMIT` / `CHECKPOINT`, torn-tail repair, and Analysis → Redo → Undo with CLRs directly into `ShardedBufferPool`.
-  - Balanced O(log N) `BPlusTree` / `ConcurrentBPlusTree` with true borrow/merge deletion, O(N) bottom-up bulk loading, streaming `RangeIter`, composite multi-column keys, and **atomic LSN-watermarked disk persistence** (`<data_dir>/indexes/*.idx` + CRC32C) for fast clean restarts.
-- **PostgreSQL-Style MVCC (`src/mvcc.rs`)**
-  - `READ COMMITTED` and `REPEATABLE READ` snapshot isolation, Commit Log (CLOG), `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT`, first-writer-wins write-conflict detection, O(log N) indexed `UPDATE`/`DELETE`/Foreign-Key checks, and `VACUUM` dead tuple reclamation.
-- **Complete SQL Frontend, Query Plan Cache & Cost-Based Optimizer (`src/sql/`, `src/planner.rs`, `src/catalog.rs`)**
-  - Full UTF-8 lexer, stratified parser with accurate operator precedence, **SQL Window Functions (`OVER (PARTITION BY ... ORDER BY ...)`)**, CTEs (`WITH`), set operations (`UNION`/`INTERSECT`/`EXCEPT`), subqueries (`IN`, `EXISTS`, scalar, derived tables), `CASE`, `CAST`, `RETURNING`, `ON CONFLICT DO NOTHING`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM`, `CHECKPOINT`, session `SET`/`SHOW`/`DISCARD`, and vector distance operators (`<->`, `<=>`).
-  - Positional `BoundExpr::Column(usize)` binding, `QueryPlanCache` (auto-invalidated on DDL/ANALYZE), constant folding, join-aware predicate pushdown, **Top-Down Projection Pruning**, cost-based B+Tree index selection, and `TopN` heap fusion.
-- **Parallel Morsel-Driven Vectorized Execution & External Spill-to-Disk Sort (`src/execution/`)**
-  - **Morsel-driven work-stealing parallel scans** across CPU cores reusing worker-local columnar `DataBatch` vectors (2048 rows/batch) with zero-copy selection vectors.
-  - Tight AVX2-friendly columnar kernels for filters and `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, single-pass zero-boxing integer `FxHashAggregate` & `FxHashJoin` (`INNER`/`LEFT`/`RIGHT`/`FULL`), O(N log K) `TopN`, full SQL Window Functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, running/partition aggregates), and **External Spill-to-Disk K-Way Merge Sort** (`work_mem`) with automatic RAII temp-file cleanup.
-- **PostgreSQL Wire Protocol v3 Server & CLI (`src/protocol/pgwire.rs`, `src/bin/dappsql.rs`)**
-  - Multi-client TCP server speaking PostgreSQL Wire Protocol v3 (Simple + Extended Query with `Describe`), tested live against `psycopg2` (libpq).
-
-## Production-Scale Benchmarks vs PostgreSQL 16.15 & MySQL 8.0.46
-
-Measured on the same 2-core Intel Xeon VM (Ubuntu 24.04) with **400,000 rows** (`100,000 users` + `300,000 orders`, 3 B+Tree indexes), **persistent disk storage + ACID WAL fsync**, and identical **128 MiB buffer pool** limits (`shared_buffers=128MB`, `innodb_buffer_pool_size=128M`). Reproducible via [`benchmarks/run_production_bench.py`](benchmarks/run_production_bench.py):
-
-| Workload (400,000 Rows, Disk + ACID WAL) | DappsQL 0.3 (Embed) | **DappsQL 0.3 (TCP)** | PostgreSQL 16.15 (TCP) | MySQL 8.0.46 (TCP) |
-|---|---:|---:|---:|---:|
-| **Bulk Load (400k rows, 3 B+Trees)** ↑ | **91,568 rows/s** | **77,586 rows/s** | 72,917 rows/s | 47,667 rows/s |
-| **OLTP PK Point Lookup 1T (QPS)** ↑ | **58,593 QPS** | **7,966 QPS** | 6,386 QPS | 3,637 QPS |
-| **OLTP PK Lookup 1T p50 Latency** ↓ | **13.7 µs** | **104.1 µs** | 141.9 µs | 254.0 µs |
-| **OLTP PK Lookup 4T Concurrent (QPS)** ↑ | **106,511 QPS** | **15,494 QPS** | 12,307 QPS | 6,483 QPS |
-| **OLTP Secondary Index Lookup (QPS)** ↑ | **58,258 QPS** | **7,841 QPS** | 5,778 QPS | 2,991 QPS |
-| **OLTP Durable ACID Update fsync (TPS)** ↑ | 166 TPS | 152 TPS | **352 TPS** | 58 TPS |
-| **OLAP Scan+Filter+Agg 300k** ↓ | **14.87 ms** | **18.68 ms** | 30.54 ms | 86.97 ms |
-| **OLAP Join 100k×300k + GroupBy + TopN** ↓ | **40.20 ms** | **44.64 ms** | 96.05 ms | 483.11 ms |
-| **OLAP Window `ROW_NUMBER() OVER`** ↓ | **20.71 ms** | **21.22 ms** | 21.18 ms | 46.28 ms |
-| **Clean Checkpoint & Cold Restart (400k)** ↓ | **613.80 ms** | — | — | — |
-
-See [`benchmarks/README.md`](benchmarks/README.md) for full methodology, transparent engineering trade-offs, and JSON output.
+```text
+  psql / psycopg2 / libpq           Rust application
+            |                              |
+     PgWireServer (TCP)            Database / Session
+            \                              /
+             +-------------+--------------+
+                           |
+                    SQL Lexer & Parser
+                           |
+             QueryPlanner + QueryPlanCache
+                           |
+            Vectorized Execution (2048-row batches)
+         morsel scans | hash join/agg | window | spill sort
+                           |
+        +------------------+------------------+
+        |                  |                  |
+  ShardedBufferPool   ConcurrentBPlusTree   WalManager
+  (32 RwLock shards)  (CRC32C snapshots)    (ARIES + fdatasync)
+        |                  |                  |
+    pages.db         indexes/*.idx       dappsql.wal   catalog.bin
+```
 
 ## Quick Start
 
+Requires a Rust toolchain with Edition 2024 support (`rustc 1.85+`).
+
 ```bash
-# Run full unit & integration test suite
-cargo test --release
-
-# Launch interactive SQL REPL (in-memory or persistent)
-cargo run --release -- repl
-cargo run --release -- repl --data ./my_db
-
-# Start PostgreSQL-wire compatible TCP server (compatible with psql & psycopg2)
-cargo run --release -- serve --host 127.0.0.1 --port 5432 --data ./my_db
-
-# Execute one-shot SQL
-cargo run --release -- exec "SELECT 2 * 3 + 4, UPPER('dappsql');"
-
-# Run built-in microbenchmarks or 400k-row production benchmark
-cargo run --release -- bench
-cargo run --release -- bench-prod --users 100000 --orders 300000
+cargo build --release
 ```
 
-## Documentation
+### CLI
 
-- [Binary Page, MVCC Record & Persistent B+Tree Format](docs/page-format.md)
-- [WAL Format & ARIES Crash Recovery](docs/wal-format.md)
-- [Query Compilation & Parallel Vectorized Execution Trace](docs/query-trace.md)
-- [Production Benchmark Harness & Results vs PostgreSQL 16 / MySQL 8.0](benchmarks/README.md)
+```bash
+# Interactive SQL shell (omit --data for in-memory mode)
+./target/release/dappsql repl --data ./mydb
+
+# One-shot SQL execution
+./target/release/dappsql exec "
+  CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL);
+  INSERT INTO users VALUES (1, 'alice'), (2, 'bob');
+  SELECT * FROM users ORDER BY id;
+"
+
+# Start a PostgreSQL wire protocol v3 TCP server
+./target/release/dappsql serve --host 127.0.0.1 --port 5432 --data ./mydb
+
+# Built-in microbenchmarks and 400k-row disk benchmark
+./target/release/dappsql bench
+./target/release/dappsql bench-prod --users 100000 --orders 300000
+```
+
+Inside the REPL, `\dt` lists tables, `\d <table>` prints column definitions, `\timing` toggles query timings, and `\q` exits.
+
+### Connecting over PostgreSQL Wire Protocol
+
+```bash
+psql -h 127.0.0.1 -p 5432 -U postgres
+```
+
+```python
+import psycopg2
+
+conn = psycopg2.connect(host="127.0.0.1", port=5432, user="postgres", dbname="dappsql")
+cur = conn.cursor()
+cur.execute("SELECT id, name FROM users WHERE id = %s", (1,))
+print(cur.fetchall())
+```
+
+### Embedding in Rust
+
+```rust
+use dappsql::{Database, DatabaseConfig, DqlResult};
+
+fn main() -> DqlResult<()> {
+    let db = Database::open("./mydb", DatabaseConfig::default())?;
+    let mut session = db.new_session();
+
+    session.execute(
+        "CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT, balance DOUBLE);
+         INSERT INTO accounts VALUES (1, 'alice', 500.0), (2, 'bob', 250.0);",
+    )?;
+
+    session.execute("BEGIN;")?;
+    session.execute("UPDATE accounts SET balance = balance - 100 WHERE id = 1;")?;
+    session.execute("UPDATE accounts SET balance = balance + 100 WHERE id = 2;")?;
+    session.execute("COMMIT;")?;
+
+    let result = session.execute_one("SELECT id, owner, balance FROM accounts ORDER BY id;")?;
+    print!("{}", result.format_table());
+    Ok(())
+}
+```
+
+## Internals
+
+### Storage and Buffer Pool
+
+Heap tables are stored as fixed-size slotted pages (default 8 KiB) with a 40-byte little-endian header containing the 64-bit page LSN and a CRC32C checksum. Checksums dispatch at runtime to x86_64 SSE4.2 (`_mm_crc32_u64`) and fall back to a slicing-by-8 implementation elsewhere.
+
+Deleted slots are tombstoned and reused on later inserts. When a page runs out of contiguous free space despite having fragmented dead space, `SlottedPage::compact` packs live tuples in place without changing existing `slot_id` indices, keeping B+Tree `(page_id, slot_id)` pointers intact.
+
+Each tuple begins with a 24-byte MVCC header (`xmin`, `xmax`, `cmin`, `cmax`). Scans check visibility from those 24 bytes before touching the payload, and `RecordSchema::decode_projected_cols` skips columns that the query does not need.
+
+`ShardedBufferPool` partitions frames across 32 independent `RwLock` shards backed by positional `pread`/`pwrite` I/O (`DiskPageStore`). Resident cache hits update `AtomicU64` LRU-2 timestamps under shared read locks so concurrent readers do not serialize on a single pool latch.
+
+### WAL and Crash Recovery
+
+Modifications append records to `dappsql.wal` in memory buffers and flush via `fdatasync` on `COMMIT` or `CHECKPOINT`. On startup, `Database::open` runs 3-phase ARIES recovery directly into the buffer pool:
+
+1. **Analysis** scans from the last checkpoint to reconstruct active transactions and dirty pages, truncating any torn tail record whose checksum fails.
+2. **Redo** replays missing page updates where `page.lsn < record.lsn`.
+3. **Undo** rolls back uncommitted transactions in reverse LSN order and emits Compensation Log Records (CLRs).
+
+### MVCC and Transactions
+
+Transactions support `READ COMMITTED` and `REPEATABLE READ` isolation, `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT`, first-writer-wins write-conflict detection, and `VACUUM` for dead tuple reclamation. Readers acquire shared locks and run concurrently with other readers; writers coordinate through a writer gate.
+
+### B+Tree Indexes
+
+Indexes are balanced B+Trees supporting single and composite keys, point and range lookups, borrow/merge deletions, and bottom-up bulk loading. Equality predicates in `UPDATE`, `DELETE`, and `FOREIGN KEY` validation use matching indexes directly rather than scanning the heap.
+
+Running `CHECKPOINT` flushes dirty pages and writes CRC32C-verified index snapshots to `<data_dir>/indexes/<name>.idx` stamped with the checkpoint LSN. On a clean restart where no WAL redo/undo was needed, `Database::open` loads these files directly instead of rebuilding indexes from heap pages.
+
+### Planner and Execution
+
+The planner resolves column references to static positional indices (`BoundExpr::Column(usize)`) and caches compiled plans per SQL string in `QueryPlanCache` (automatically invalidated whenever DDL or `ANALYZE` bumps `catalog_version`). Optimization passes include:
+
+- constant folding and boolean simplification
+- predicate pushdown through joins
+- top-down projection pruning across scans, joins, aggregates, window operators, and sorts (`COUNT(*)` prunes down to an empty projection list)
+- cost-based B+Tree index selection (point, range, `BETWEEN`, `IN`, composite prefixes)
+- `Sort` + `Limit` fusion into a bounded `TopN` heap
+
+Execution operates on 2048-row columnar `DataBatch` blocks with zero-copy selection vectors. Table scans above 32 pages run across worker threads using 16-page morsel stealing and worker-local vector reuse. Vectorized kernels handle filters and global `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, hash joins and group-by aggregations use `FxHashMap`, and `Sort` spills sorted runs to temporary files for K-way merge sort whenever buffered rows exceed `work_mem`.
+
+## SQL Support
+
+| Area | Supported |
+|---|---|
+| Data types | `INT8`/`TINYINT`, `INT16`/`SMALLINT`, `INT32`/`INT`/`SERIAL`, `INT64`/`BIGINT`/`BIGSERIAL`, `FLOAT32`/`REAL`, `FLOAT64`/`DOUBLE`/`NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`JSON`/`JSONB`, `BYTES`/`BYTEA`, `DATE`, `TIMESTAMP`, `UUID`, `VECTOR(n)` (`<->`, `<=>`) |
+| Queries | `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL` joins, `WITH` (CTEs), `UNION`/`INTERSECT`/`EXCEPT`, `IN`/`EXISTS`/scalar/derived subqueries, `GROUP BY`/`HAVING`, `ORDER BY`/`LIMIT`/`OFFSET`, `DISTINCT`, `CASE`, `CAST`, `LIKE`/`ILIKE` |
+| Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, partition and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` with `OVER (PARTITION BY ... ORDER BY ...)` |
+| DML & DDL | `CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX`, `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `NOT NULL`, `DEFAULT`, `CHECK`, `INSERT ... ON CONFLICT DO NOTHING`, `UPDATE`, `DELETE`, `RETURNING` |
+| Transactions & ops | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM`, `CHECKPOINT`, `SET`/`SHOW`/`DISCARD`, `dql_catalog.*` system tables |
+
+## Benchmarks
+
+Measured on a 2-vCPU Intel Xeon (2.30 GHz, SSE4.2/AVX2, 7.8 GiB RAM, Ubuntu 24.04) over 400,000 rows (`100,000 users` + `300,000 orders`, 3 B+Tree indexes), persistent disk storage, synchronous commit (`fdatasync`), 128 MiB buffer pool (`shared_buffers=128MB`, `innodb_buffer_pool_size=128M`), and 64 MiB `work_mem`. TCP benchmarks run through `psycopg2` (DappsQL & PostgreSQL) and `pymysql` (MySQL).
+
+| Workload (400k rows, disk + ACID WAL) | DappsQL 0.3 (Embed) | DappsQL 0.3 (TCP) | PostgreSQL 16.15 | MySQL 8.0.46 |
+|---|---:|---:|---:|---:|
+| Bulk load (400k rows, 3 B+Trees) | 91,568 rows/s | 77,586 rows/s | 72,917 rows/s | 47,667 rows/s |
+| OLTP PK lookup, 1 thread | 58,593 QPS | 7,966 QPS | 6,386 QPS | 3,637 QPS |
+| OLTP PK lookup, 1 thread p50 latency | 13.7 us | 104.1 us | 141.9 us | 254.0 us |
+| OLTP PK lookup, 4 threads | 106,511 QPS | 15,494 QPS | 12,307 QPS | 6,483 QPS |
+| OLTP secondary index lookup | 58,258 QPS | 7,841 QPS | 5,778 QPS | 2,991 QPS |
+| OLTP durable ACID update (`fsync`) | 166 TPS | 152 TPS | 352 TPS | 58 TPS |
+| OLAP scan + filter + agg (300k rows) | 14.87 ms | 18.68 ms | 30.54 ms | 86.97 ms |
+| OLAP join (100k x 300k) + group by + top-N | 40.20 ms | 44.64 ms | 96.05 ms | 483.11 ms |
+| OLAP window (`ROW_NUMBER() OVER`) | 20.71 ms | 21.22 ms | 21.18 ms | 46.28 ms |
+| Clean checkpoint & cold restart (400k rows) | 613.80 ms | - | - | - |
+
+DappsQL is faster than PostgreSQL 16 and MySQL 8 on OLTP point reads, bulk loading, and analytical scans/joins because cache hits do not take exclusive buffer pool locks, unused columns are pruned before decode, and large scans run in parallel over columnar batches.
+
+PostgreSQL 16 leads on durable single-statement `UPDATE` TPS (352 vs 152 TPS) because Postgres writes into pre-allocated 16 MiB WAL segment files so `fdatasync` skips filesystem inode-size metadata updates. DappsQL currently appends to a growing `dappsql.wal` file, which incurs that metadata flush on each commit.
+
+Full methodology, queries, and raw output live in [benchmarks/README.md](benchmarks/README.md) and [benchmarks/latest_results.json](benchmarks/latest_results.json). To reproduce:
+
+```bash
+cargo build --release --bin dappsql
+python3 benchmarks/run_production_bench.py --users 100000 --orders 300000 --out-json benchmarks/latest_results.json
+```
+
+## Configuration
+
+Key fields on `DatabaseConfig` (`src/config.rs`):
+
+| Field | Default | Notes |
+|---|---|---|
+| `page_size` | `8192` | Supported values: 4096, 8192, 16384, 32768 |
+| `buffer_pool_size` | `128 MiB` | Divided across `buffer_pool_shards` |
+| `buffer_pool_shards` | `32` | Must be a power of two |
+| `work_mem` | `64 MiB` | Memory budget before `Sort` spills runs to disk |
+| `parallel_workers` | `0` | `0` auto-detects CPU cores via `available_parallelism` |
+| `wal_sync_on_commit` | `true` | Calls `fdatasync` on every `COMMIT` when enabled |
+| `vector_batch_size` | `2048` | Rows per columnar `DataBatch` |
+| `plan_cache_capacity` | `512` | Max cached compiled plans (`0` disables cache) |
+| `btree_order` | `64` | B+Tree branching factor |
+
+## On-Disk Layout
+
+When opened with `--data <dir>`, DappsQL writes:
+
+```text
+<dir>/
+  catalog.bin          atomic catalog snapshot (tables, schemas, indexes, stats)
+  pages.db             fixed-size slotted heap pages
+  dappsql.wal          write-ahead log with per-record CRC32C
+  indexes/<name>.idx   LSN-stamped B+Tree snapshots written on CHECKPOINT
+```
+
+## Repository Structure
+
+```text
+src/
+  bin/dappsql.rs         CLI (repl, serve, exec, bench, bench-prod)
+  checksum.rs            SSE4.2 / slicing-by-8 CRC32C and FxHashMap
+  config.rs              DatabaseConfig and validation
+  catalog.rs             schema metadata, statistics, catalog persistence
+  engine.rs              Database, Session, parallel scan coordinator, DML/DDL
+  mvcc.rs                snapshots, CLOG, savepoints, VACUUM horizon
+  wal.rs                 WAL writer, group commit, 3-phase ARIES recovery
+  planner.rs             binding, CBO, projection pruning, plan formatting
+  types.rs               DataType, ScalarValue, CompositeKey, date/time/UUID/vector
+  sql/                   UTF-8 lexer, AST, recursive-descent parser
+  storage/               SlottedPage, MVCC record codec, DiskPageStore, ShardedBufferPool
+  index/                 BPlusTree, ConcurrentBPlusTree, .idx persistence
+  execution/             vectorized operators, window functions, external spill sort
+  protocol/              PostgreSQL wire protocol v3 TCP server
+tests/
+  integration.rs         end-to-end SQL, MVCC, ARIES recovery, PG wire, spill sort tests
+docs/
+  page-format.md         binary page, MVCC tuple, and .idx layout
+  wal-format.md          binary WAL record format and ARIES phases
+  query-trace.md         end-to-end SQL compilation and execution walkthrough
+benchmarks/
+  run_production_bench.py  isolated harness against PostgreSQL and MySQL
+```
+
+Detailed format notes live in [docs/page-format.md](docs/page-format.md), [docs/wal-format.md](docs/wal-format.md), and [docs/query-trace.md](docs/query-trace.md).
+
+## Known Limitations
+
+- Concurrent readers scale across cores, but write transactions serialize behind an engine-level write gate.
+- `dappsql.wal` grows by append rather than recycling pre-allocated WAL segments, which limits single-statement durable `fsync` write throughput relative to PostgreSQL.
+- B+Tree indexes reside in memory and persist via checkpoint snapshots rather than paging through the buffer pool, so index data must fit in RAM.
+- Morsel-driven parallelism currently covers sequential scans; hash joins and hash aggregations execute single-threaded over batches.
+- `PgWireServer` uses trust authentication and declines TLS, so it is only suitable for local or trusted networks.
+
+## Testing
+
+```bash
+cargo test --release --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+```

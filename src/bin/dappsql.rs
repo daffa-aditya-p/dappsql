@@ -166,6 +166,9 @@ fn run_exec(args: &[String]) {
         Ok(results) => {
             for res in results {
                 print!("{}", res.format_table());
+                if !matches!(res, dappsql::QueryResult::Rows { .. }) {
+                    println!();
+                }
             }
             eprintln!("Time: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
         }
