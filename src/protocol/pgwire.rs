@@ -1,14 +1,16 @@
 use std::{
     io::{BufReader, BufWriter, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 use crate::{
+    auth::{AuthThrottle, PasswordAuth, RoleLevel, ScramServerChallenge, csprng_bytes},
     checksum::FxHashMap,
     dql_err,
     engine::{Database, QueryResult, Session},
@@ -18,9 +20,17 @@ use crate::{
 };
 
 const SSL_REQUEST_CODE: u32 = 80_877_103;
+const CANCEL_REQUEST_CODE: u32 = 80_877_102;
 const PROTOCOL_V3: u32 = 196_608; // (3 << 16) | 0
+const AUTH_OK: u32 = 0;
+const AUTH_SASL: u32 = 10;
+const AUTH_SASL_CONTINUE: u32 = 11;
+const AUTH_SASL_FINAL: u32 = 12;
+const SASL_MECHANISM_SCRAM_SHA256: &str = "SCRAM-SHA-256";
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Multi-client PostgreSQL Wire Protocol v3.0 Server.
+/// Multi-client PostgreSQL Wire Protocol v3.0 Server with RFC 7677 SCRAM-SHA-256 authentication,
+/// RBAC enforcement, anti-enumeration dummy challenges, and per-(IP, user) brute-force throttling.
 /// Compatible with `psql`, `psycopg`, Node `pg`, Go `pgx`, and Rust `tokio-postgres`.
 pub struct PgWireServer {
     db: Database,
@@ -29,6 +39,7 @@ pub struct PgWireServer {
     shutdown: Arc<AtomicBool>,
     active_conns: Arc<AtomicU32>,
     max_conns: u32,
+    throttle: Arc<AuthThrottle>,
 }
 
 impl PgWireServer {
@@ -52,6 +63,7 @@ impl PgWireServer {
             shutdown: Arc::new(AtomicBool::new(false)),
             active_conns: Arc::new(AtomicU32::new(0)),
             max_conns: max_conns.max(1),
+            throttle: Arc::new(AuthThrottle::new()),
         })
     }
 
@@ -74,10 +86,17 @@ impl PgWireServer {
 
         while !self.shutdown.load(Ordering::Acquire) {
             match self.listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((mut stream, peer)) => {
                     let cur = self.active_conns.fetch_add(1, Ordering::AcqRel) + 1;
                     if cur > self.max_conns {
                         self.active_conns.fetch_sub(1, Ordering::AcqRel);
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                        let _ = write_raw_fatal_error(
+                            &mut stream,
+                            "53300",
+                            "sorry, too many clients already",
+                        );
+                        let _ = stream.flush();
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         continue;
                     }
@@ -85,15 +104,16 @@ impl PgWireServer {
                     let _ = stream.set_nodelay(true);
                     let db = self.db.clone();
                     let active = Arc::clone(&self.active_conns);
+                    let throttle = Arc::clone(&self.throttle);
                     let pid = next_pid;
                     next_pid = next_pid.wrapping_add(1);
                     thread::spawn(move || {
-                        let _ = handle_connection(stream, db, pid);
+                        let _ = handle_connection(stream, peer, db, pid, throttle);
                         active.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(std::time::Duration::from_millis(2));
+                    thread::sleep(Duration::from_millis(2));
                 }
                 Err(_) => break,
             }
@@ -104,12 +124,29 @@ impl PgWireServer {
     /// Handle a single connection synchronously (useful for deterministic tests).
     pub fn accept_one(&self) -> DqlResult<()> {
         let _ = self.listener.set_nonblocking(false);
-        let (stream, _) = self
+        let (stream, peer) = self
             .listener
             .accept()
             .map_err(|e| dql_err!(ErrorCode::IoError, "pgwire::accept_one", "{}", e))?;
         let _ = stream.set_nodelay(true);
-        handle_connection(stream, self.db.clone(), 1000)
+        handle_connection(
+            stream,
+            peer,
+            self.db.clone(),
+            1000,
+            Arc::clone(&self.throttle),
+        )
+    }
+}
+
+/// Returns true iff `ip` is a local loopback peer (`127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.x.x.x`).
+/// Empty-password TCP authentication is strictly restricted to loopback peers.
+pub fn is_loopback_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
     }
 }
 
@@ -124,21 +161,30 @@ struct Portal {
     described: bool,
 }
 
-fn handle_connection(stream: TcpStream, db: Database, backend_pid: u32) -> DqlResult<()> {
+fn handle_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    db: Database,
+    backend_pid: u32,
+    throttle: Arc<AuthThrottle>,
+) -> DqlResult<()> {
+    // Bound unauthenticated handshake reads so slowloris sockets cannot hold threads forever.
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let reader_stream = stream
         .try_clone()
         .map_err(|e| dql_err!(ErrorCode::IoError, "pgwire::clone", "{}", e))?;
     let mut reader = BufReader::new(reader_stream);
     let mut writer = BufWriter::new(stream);
 
-    // Phase 1: Startup / optional SSL negotiation
-    loop {
+    // Phase 1: Startup / optional SSL negotiation + parameter extraction
+    let startup_params = loop {
         let mut len_buf = [0u8; 4];
         if reader.read_exact(&mut len_buf).is_err() {
             return Ok(());
         }
         let len = u32::from_be_bytes(len_buf) as usize;
-        if !(8..=1024 * 1024).contains(&len) {
+        if !(8..=64 * 1024).contains(&len) {
             return Err(dql_err!(
                 ErrorCode::ProtocolError,
                 "pgwire::startup",
@@ -159,19 +205,79 @@ fn handle_connection(stream: TcpStream, db: Database, backend_pid: u32) -> DqlRe
                 .map_err(|e| dql_err!(ErrorCode::IoError, "pgwire::ssl_no", "{}", e))?;
             continue;
         }
+        if code == CANCEL_REQUEST_CODE {
+            return Ok(());
+        }
         if code != PROTOCOL_V3 {
-            return Err(dql_err!(
+            let err = dql_err!(
                 ErrorCode::ProtocolError,
                 "pgwire::startup",
                 "unsupported protocol version {}",
                 code
-            ));
+            );
+            let _ = write_fatal_error_response(&mut writer, &err);
+            let _ = writer.flush();
+            return Err(err);
         }
-        break;
+        break parse_startup_params(&body[4..]);
+    };
+
+    let username = startup_params
+        .iter()
+        .find(|(k, _)| k == "user")
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if username.is_empty() {
+        let err = dql_err!(
+            ErrorCode::AuthDenied,
+            "pgwire::auth",
+            "no PostgreSQL user name specified in startup packet"
+        );
+        let _ = write_fatal_error_response(&mut writer, &err);
+        let _ = writer.flush();
+        return Ok(());
     }
 
-    // Send AuthenticationOk + Server Parameters + BackendKeyData + ReadyForQuery
-    write_auth_ok(&mut writer)?;
+    // Phase 1b: Authentication (Loopback empty-password or RFC 7677 SCRAM-SHA-256)
+    let peer_ip = peer_addr.ip();
+    let backoff = throttle.backoff_for(peer_ip, &username);
+    if !backoff.is_zero() {
+        thread::sleep(backoff);
+    }
+
+    if let Err(auth_err) =
+        authenticate_wire(&mut reader, &mut writer, &db, peer_ip, &username, &throttle)
+    {
+        let _ = write_fatal_error_response(&mut writer, &auth_err);
+        let _ = writer.flush();
+        return Ok(());
+    }
+
+    // Open authenticated RBAC session.
+    let mut session = match db.new_session_as(&username) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = write_fatal_error_response(&mut writer, &err);
+            let _ = writer.flush();
+            return Ok(());
+        }
+    };
+    let is_superuser = session
+        .current_role()
+        .is_ok_and(|r| r == RoleLevel::SuperAdmin);
+
+    // Clear handshake timeouts once authenticated so idle pooled connections stay open.
+    let _ = reader.get_ref().set_read_timeout(None);
+    let _ = writer.get_ref().set_write_timeout(None);
+
+    let mut secret_bytes = [0u8; 4];
+    let backend_secret = if csprng_bytes(&mut secret_bytes).is_ok() {
+        u32::from_be_bytes(secret_bytes)
+    } else {
+        backend_pid.wrapping_mul(0x9E37_79B9)
+    };
+
+    // Send Server Parameters + BackendKeyData + ReadyForQuery
     write_param_status(
         &mut writer,
         "server_version",
@@ -183,14 +289,19 @@ fn handle_connection(stream: TcpStream, db: Database, backend_pid: u32) -> DqlRe
     write_param_status(&mut writer, "TimeZone", "UTC")?;
     write_param_status(&mut writer, "integer_datetimes", "on")?;
     write_param_status(&mut writer, "standard_conforming_strings", "on")?;
-    write_backend_key_data(&mut writer, backend_pid, 0x1234_5678)?;
+    write_param_status(&mut writer, "session_authorization", session.current_user())?;
+    write_param_status(
+        &mut writer,
+        "is_superuser",
+        if is_superuser { "on" } else { "off" },
+    )?;
+    write_backend_key_data(&mut writer, backend_pid, backend_secret)?;
     write_ready_for_query(&mut writer, b'I')?;
     writer
         .flush()
         .map_err(|e| dql_err!(ErrorCode::IoError, "pgwire::flush", "{}", e))?;
 
     // Phase 2: Query Loop (Simple Query + Extended Query Protocol)
-    let mut session = db.new_session();
     let mut prepared: FxHashMap<String, PreparedStmt> = FxHashMap::default();
     let mut portals: FxHashMap<String, Portal> = FxHashMap::default();
 
@@ -249,52 +360,33 @@ fn handle_connection(stream: TcpStream, db: Database, backend_pid: u32) -> DqlRe
             }
             // 'B' Bind (Extended Query)
             b'B' => {
-                let (portal_name, pos) = read_cstr(&payload, 0);
-                let (stmt_name, mut pos) = read_cstr(&payload, pos);
-                // Skip param format codes
-                let fmt_count = read_u16_be(&payload, &mut pos) as usize;
-                pos += fmt_count * 2;
-                // Read parameter values
-                let param_count = read_u16_be(&payload, &mut pos) as usize;
-                let mut params = Vec::with_capacity(param_count);
-                for _ in 0..param_count {
-                    let plen = read_i32_be(&payload, &mut pos);
-                    if plen < 0 {
-                        params.push(ScalarValue::Null);
-                    } else {
-                        let plen = plen as usize;
-                        let s = String::from_utf8_lossy(&payload[pos..pos + plen]).to_string();
-                        pos += plen;
-                        // Smart literal inference for text-format parameters
-                        if let Ok(i) = s.parse::<i64>() {
-                            params.push(ScalarValue::Int64(i));
-                        } else if let Ok(f) = s.parse::<f64>() {
-                            params.push(ScalarValue::Float64(f));
+                match parse_bind_payload(&payload) {
+                    Ok((portal_name, stmt_name, params)) => {
+                        if let Some(stmt) = prepared.get(&stmt_name) {
+                            portals.insert(
+                                portal_name,
+                                Portal {
+                                    sql: stmt.sql.clone(),
+                                    params,
+                                    described: false,
+                                },
+                            );
+                            write_msg(&mut writer, b'2', &[])?; // BindComplete
                         } else {
-                            params.push(ScalarValue::Text(s));
+                            write_error_response(
+                                &mut writer,
+                                &dql_err!(
+                                    ErrorCode::NotFound,
+                                    "pgwire::bind",
+                                    "prepared statement '{}' not found",
+                                    stmt_name
+                                ),
+                            )?;
                         }
                     }
-                }
-                if let Some(stmt) = prepared.get(&stmt_name) {
-                    portals.insert(
-                        portal_name,
-                        Portal {
-                            sql: stmt.sql.clone(),
-                            params,
-                            described: false,
-                        },
-                    );
-                    write_msg(&mut writer, b'2', &[])?; // BindComplete
-                } else {
-                    write_error_response(
-                        &mut writer,
-                        &dql_err!(
-                            ErrorCode::NotFound,
-                            "pgwire::bind",
-                            "prepared statement '{}' not found",
-                            stmt_name
-                        ),
-                    )?;
+                    Err(err) => {
+                        write_error_response(&mut writer, &err)?;
+                    }
                 }
             }
             // 'D' Describe ('S' = Statement, 'P' = Portal)
@@ -384,6 +476,293 @@ fn handle_connection(stream: TcpStream, db: Database, backend_pid: u32) -> DqlRe
     Ok(())
 }
 
+/// Authenticate a wire client using either loopback-only empty password or full RFC 7677
+/// SCRAM-SHA-256 challenge-response (including constant-time dummy round for unknown/locked users).
+fn authenticate_wire<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    db: &Database,
+    peer_ip: IpAddr,
+    username: &str,
+    throttle: &AuthThrottle,
+) -> DqlResult<()> {
+    let user_opt = db.lookup_user(username)?;
+
+    // Fast path: unlocked user with empty password (e.g. default `root` on localhost).
+    if let Some(user) = &user_opt
+        && !user.is_locked
+        && matches!(user.password, PasswordAuth::Empty)
+    {
+        if is_loopback_peer(peer_ip) {
+            throttle.record_success(peer_ip, username);
+            write_auth_ok(writer)?;
+            return Ok(());
+        }
+        throttle.record_failure(peer_ip, username);
+        return Err(dql_err!(
+            ErrorCode::AuthDenied,
+            "pgwire::auth",
+            "empty password login for user '{}' is restricted to localhost; set a password via ALTER USER {} WITH PASSWORD '...'",
+            username,
+            username
+        ));
+    }
+
+    // All passworded, locked, and unknown users go through SASL SCRAM-SHA-256.
+    write_auth_sasl(writer)?;
+    writer
+        .flush()
+        .map_err(|e| dql_err!(ErrorCode::IoError, "pgwire::sasl_flush", "{}", e))?;
+
+    let init_payload = read_sasl_message(reader)?;
+    let (mech, mut pos) = read_cstr(&init_payload, 0);
+    if mech != SASL_MECHANISM_SCRAM_SHA256 {
+        throttle.record_failure(peer_ip, username);
+        return Err(dql_err!(
+            ErrorCode::AuthFailed,
+            "pgwire::sasl",
+            "unsupported SASL mechanism '{}' (expected SCRAM-SHA-256)",
+            mech
+        ));
+    }
+    if pos + 4 > init_payload.len() {
+        throttle.record_failure(peer_ip, username);
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::sasl",
+            "truncated SASLInitialResponse"
+        ));
+    }
+    let init_len = read_i32_be(&init_payload, &mut pos);
+    if init_len <= 0 {
+        throttle.record_failure(peer_ip, username);
+        return Err(dql_err!(
+            ErrorCode::AuthFailed,
+            "pgwire::sasl",
+            "missing SCRAM client-first-message"
+        ));
+    }
+    let end = pos.checked_add(init_len as usize).ok_or_else(|| {
+        dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::sasl",
+            "invalid SASLInitialResponse length"
+        )
+    })?;
+    let Some(client_first_bytes) = init_payload.get(pos..end) else {
+        throttle.record_failure(peer_ip, username);
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::sasl",
+            "truncated SCRAM client-first-message"
+        ));
+    };
+    let client_first = std::str::from_utf8(client_first_bytes).map_err(|_| {
+        throttle.record_failure(peer_ip, username);
+        dql_err!(
+            ErrorCode::AuthFailed,
+            "pgwire::sasl",
+            "non-UTF8 SCRAM client-first-message"
+        )
+    })?;
+
+    let is_locked = user_opt.as_ref().is_some_and(|u| u.is_locked);
+    let (challenge, server_first) = match &user_opt {
+        Some(user) if !user.is_locked => match &user.password {
+            PasswordAuth::ScramSha256 {
+                iterations,
+                salt,
+                stored_key,
+                server_key,
+            } => ScramServerChallenge::start(
+                client_first,
+                salt,
+                *iterations,
+                *stored_key,
+                *server_key,
+            )?,
+            PasswordAuth::Empty => ScramServerChallenge::start_dummy(client_first, username)?,
+        },
+        _ => ScramServerChallenge::start_dummy(client_first, username)?,
+    };
+
+    write_auth_sasl_continue(writer, &server_first)?;
+    writer
+        .flush()
+        .map_err(|e| dql_err!(ErrorCode::IoError, "pgwire::sasl_flush", "{}", e))?;
+
+    let final_payload = read_sasl_message(reader)?;
+    let client_final = std::str::from_utf8(&final_payload).map_err(|_| {
+        throttle.record_failure(peer_ip, username);
+        dql_err!(
+            ErrorCode::AuthFailed,
+            "pgwire::sasl",
+            "non-UTF8 SCRAM client-final-message"
+        )
+    })?;
+
+    match challenge.verify_client_final(client_final) {
+        Ok(server_final) => {
+            throttle.record_success(peer_ip, username);
+            write_auth_sasl_final(writer, &server_final)?;
+            write_auth_ok(writer)?;
+            Ok(())
+        }
+        Err(_) => {
+            throttle.record_failure(peer_ip, username);
+            if is_locked {
+                Err(dql_err!(
+                    ErrorCode::AuthDenied,
+                    "pgwire::auth",
+                    "account '{}' is locked",
+                    username
+                ))
+            } else {
+                Err(dql_err!(
+                    ErrorCode::AuthFailed,
+                    "pgwire::auth",
+                    "password authentication failed for user '{}'",
+                    username
+                ))
+            }
+        }
+    }
+}
+
+fn read_sasl_message<R: Read>(reader: &mut R) -> DqlResult<Vec<u8>> {
+    let mut tag = [0u8; 1];
+    reader.read_exact(&mut tag).map_err(|e| {
+        dql_err!(
+            ErrorCode::AuthFailed,
+            "pgwire::sasl",
+            "connection closed during authentication: {}",
+            e
+        )
+    })?;
+    if tag[0] != b'p' {
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::sasl",
+            "expected SASL password message ('p'), got 0x{:02x}",
+            tag[0]
+        ));
+    }
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).map_err(|e| {
+        dql_err!(
+            ErrorCode::AuthFailed,
+            "pgwire::sasl",
+            "connection closed during authentication: {}",
+            e
+        )
+    })?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if !(4..=16_384).contains(&len) {
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::sasl",
+            "invalid SASL message length {}",
+            len
+        ));
+    }
+    let mut payload = vec![0u8; len - 4];
+    reader.read_exact(&mut payload).map_err(|e| {
+        dql_err!(
+            ErrorCode::AuthFailed,
+            "pgwire::sasl",
+            "connection closed during authentication: {}",
+            e
+        )
+    })?;
+    Ok(payload)
+}
+
+fn parse_startup_params(buf: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < buf.len() {
+        let (k, next) = read_cstr(buf, pos);
+        if k.is_empty() {
+            break;
+        }
+        let (v, after) = read_cstr(buf, next);
+        out.push((k, v));
+        pos = after;
+    }
+    out
+}
+
+fn parse_bind_payload(payload: &[u8]) -> DqlResult<(String, String, Vec<ScalarValue>)> {
+    let (portal_name, pos) = read_cstr(payload, 0);
+    let (stmt_name, mut pos) = read_cstr(payload, pos);
+    // Skip param format codes with checked bounds
+    let fmt_count = read_u16_be(payload, &mut pos) as usize;
+    let skip_bytes = fmt_count.checked_mul(2).ok_or_else(|| {
+        dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::bind",
+            "format count overflow"
+        )
+    })?;
+    pos = pos.checked_add(skip_bytes).ok_or_else(|| {
+        dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::bind",
+            "truncated bind format codes"
+        )
+    })?;
+    if pos > payload.len() {
+        return Err(dql_err!(
+            ErrorCode::ProtocolError,
+            "pgwire::bind",
+            "truncated bind payload"
+        ));
+    }
+    // Read parameter values with checked bounds
+    let param_count = read_u16_be(payload, &mut pos) as usize;
+    let mut params = Vec::with_capacity(param_count.min(1024));
+    for _ in 0..param_count {
+        if pos + 4 > payload.len() {
+            return Err(dql_err!(
+                ErrorCode::ProtocolError,
+                "pgwire::bind",
+                "truncated bind parameter length"
+            ));
+        }
+        let plen = read_i32_be(payload, &mut pos);
+        if plen < 0 {
+            params.push(ScalarValue::Null);
+        } else {
+            let plen = plen as usize;
+            let end = pos.checked_add(plen).ok_or_else(|| {
+                dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "bind parameter length overflow"
+                )
+            })?;
+            let Some(slice) = payload.get(pos..end) else {
+                return Err(dql_err!(
+                    ErrorCode::ProtocolError,
+                    "pgwire::bind",
+                    "truncated bind parameter value"
+                ));
+            };
+            let s = String::from_utf8_lossy(slice).to_string();
+            pos = end;
+            // Smart literal inference for text-format parameters
+            if let Ok(i) = s.parse::<i64>() {
+                params.push(ScalarValue::Int64(i));
+            } else if let Ok(f) = s.parse::<f64>() {
+                params.push(ScalarValue::Float64(f));
+            } else {
+                params.push(ScalarValue::Text(s));
+            }
+        }
+    }
+    Ok((portal_name, stmt_name, params))
+}
+
 fn txn_status_byte(session: &Session) -> u8 {
     if session.in_transaction() { b'T' } else { b'I' }
 }
@@ -445,7 +824,30 @@ fn write_msg<W: Write>(w: &mut W, tag: u8, body: &[u8]) -> DqlResult<()> {
 }
 
 fn write_auth_ok<W: Write>(w: &mut W) -> DqlResult<()> {
-    write_msg(w, b'R', &0_u32.to_be_bytes())
+    write_msg(w, b'R', &AUTH_OK.to_be_bytes())
+}
+
+fn write_auth_sasl<W: Write>(w: &mut W) -> DqlResult<()> {
+    let mut body = Vec::with_capacity(4 + SASL_MECHANISM_SCRAM_SHA256.len() + 2);
+    body.extend_from_slice(&AUTH_SASL.to_be_bytes());
+    body.extend_from_slice(SASL_MECHANISM_SCRAM_SHA256.as_bytes());
+    body.push(0);
+    body.push(0); // end of SASL mechanism list
+    write_msg(w, b'R', &body)
+}
+
+fn write_auth_sasl_continue<W: Write>(w: &mut W, server_first: &str) -> DqlResult<()> {
+    let mut body = Vec::with_capacity(4 + server_first.len());
+    body.extend_from_slice(&AUTH_SASL_CONTINUE.to_be_bytes());
+    body.extend_from_slice(server_first.as_bytes());
+    write_msg(w, b'R', &body)
+}
+
+fn write_auth_sasl_final<W: Write>(w: &mut W, server_final: &str) -> DqlResult<()> {
+    let mut body = Vec::with_capacity(4 + server_final.len());
+    body.extend_from_slice(&AUTH_SASL_FINAL.to_be_bytes());
+    body.extend_from_slice(server_final.as_bytes());
+    write_msg(w, b'R', &body)
 }
 
 fn write_param_status<W: Write>(w: &mut W, key: &str, val: &str) -> DqlResult<()> {
@@ -512,20 +914,41 @@ fn write_data_row<W: Write>(w: &mut W, row: &[ScalarValue]) -> DqlResult<()> {
 }
 
 fn write_error_response<W: Write>(w: &mut W, err: &DqlError) -> DqlResult<()> {
-    let mut body = Vec::with_capacity(64 + err.message.len());
+    write_error_with_severity(w, "ERROR", err.sqlstate(), &err.message)
+}
+
+fn write_fatal_error_response<W: Write>(w: &mut W, err: &DqlError) -> DqlResult<()> {
+    write_error_with_severity(w, "FATAL", err.sqlstate(), &err.message)
+}
+
+fn write_raw_fatal_error<W: Write>(w: &mut W, sqlstate: &str, message: &str) -> DqlResult<()> {
+    write_error_with_severity(w, "FATAL", sqlstate, message)
+}
+
+fn write_error_with_severity<W: Write>(
+    w: &mut W,
+    severity: &str,
+    sqlstate: &str,
+    message: &str,
+) -> DqlResult<()> {
+    let mut body = Vec::with_capacity(64 + message.len());
     body.push(b'S');
-    body.extend_from_slice(b"ERROR\0");
+    body.extend_from_slice(severity.as_bytes());
+    body.push(0);
     body.push(b'C');
-    body.extend_from_slice(err.sqlstate().as_bytes());
+    body.extend_from_slice(sqlstate.as_bytes());
     body.push(0);
     body.push(b'M');
-    body.extend_from_slice(err.message.as_bytes());
+    body.extend_from_slice(message.as_bytes());
     body.push(0);
     body.push(0); // terminator
     write_msg(w, b'E', &body)
 }
 
 fn read_cstr(buf: &[u8], start: usize) -> (String, usize) {
+    if start >= buf.len() {
+        return (String::new(), buf.len());
+    }
     let mut end = start;
     while end < buf.len() && buf[end] != 0 {
         end += 1;
@@ -550,4 +973,61 @@ fn read_i32_be(buf: &[u8], pos: &mut usize) -> i32 {
     let v = i32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
     *pos += 4;
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn loopback_peer_classification_for_empty_password_policy() {
+        assert!(is_loopback_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_loopback_peer(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 1))));
+        assert!(is_loopback_peer(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_loopback_peer(IpAddr::V6(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped()
+        )));
+
+        assert!(!is_loopback_peer(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 10
+        ))));
+        assert!(!is_loopback_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+        assert!(!is_loopback_peer(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))));
+        assert!(!is_loopback_peer(IpAddr::V6(
+            Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped()
+        )));
+    }
+
+    #[test]
+    fn non_loopback_empty_password_is_rejected_with_28000() {
+        let db = Database::open_in_memory().unwrap();
+        let throttle = AuthThrottle::new();
+        let mut reader: &[u8] = &[];
+        let mut writer: Vec<u8> = Vec::new();
+        let err = authenticate_wire(
+            &mut reader,
+            &mut writer,
+            &db,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            "root",
+            &throttle,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code, ErrorCode::AuthDenied);
+        assert_eq!(err.sqlstate(), "28000");
+    }
+
+    #[test]
+    fn malformed_bind_payload_returns_protocol_error_without_panic() {
+        // Portal "", Stmt "", 0 format codes, 1 param with bogus length 999999
+        let mut bad = Vec::new();
+        bad.push(0);
+        bad.push(0);
+        bad.extend_from_slice(&0u16.to_be_bytes());
+        bad.extend_from_slice(&1u16.to_be_bytes());
+        bad.extend_from_slice(&999_999i32.to_be_bytes());
+        let err = parse_bind_payload(&bad).unwrap_err();
+        assert_eq!(err.error_code, ErrorCode::ProtocolError);
+    }
 }

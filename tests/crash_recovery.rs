@@ -247,7 +247,7 @@ fn pg_connect(port: u16) -> std::net::TcpStream {
     let mut client = stream.expect("dappsql serve did not start listening in time");
     let mut startup_body = Vec::new();
     startup_body.extend_from_slice(&196_608_u32.to_be_bytes());
-    startup_body.extend_from_slice(b"user\0postgres\0database\0dappsql\0\0");
+    startup_body.extend_from_slice(b"user\0root\0database\0dappsql\0\0");
     let mut startup = Vec::new();
     startup.extend_from_slice(&((startup_body.len() + 4) as u32).to_be_bytes());
     startup.extend_from_slice(&startup_body);

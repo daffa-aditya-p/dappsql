@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::{
+    auth::{DEFAULT_ROOT_USER, PasswordAuth, RoleLevel, UserSchema},
     checksum::{FxHashMap, crc32c},
     dql_err,
     error::{DqlResult, ErrorCode},
@@ -15,6 +16,8 @@ use crate::{
 
 const CATALOG_MAGIC_V1: u32 = 0xDACA_0002;
 const CATALOG_MAGIC_V2: u32 = 0xDACA_0003;
+const CATALOG_MAGIC_V3: u32 = 0xDACA_0004;
+const SYS_USERS_TABLE_ID: u32 = 0xFFFF_0001;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnSchema {
@@ -146,6 +149,7 @@ pub struct Catalog {
     indexes_by_name: BTreeMap<String, IndexSchema>,
     tables_by_id: FxHashMap<u32, (String, String)>,
     sequences: BTreeMap<String, SequenceSchema>,
+    users: BTreeMap<String, UserSchema>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,8 +181,11 @@ pub struct CatalogTxn {
 }
 
 impl Catalog {
-    /// Create a catalog seeded with the system tables (`dql_catalog.dql_tables`, `dql_columns`, `dql_indexes`).
+    /// Create a catalog seeded with the system tables and the default `root` SuperAdmin user.
     pub fn bootstrap() -> Self {
+        let mut users = BTreeMap::new();
+        let root = UserSchema::default_root();
+        users.insert(root.username.clone(), root);
         let mut catalog = Self {
             next_table_id: 1,
             next_index_id: 1,
@@ -186,10 +193,37 @@ impl Catalog {
             indexes_by_name: BTreeMap::new(),
             tables_by_id: FxHashMap::default(),
             sequences: BTreeMap::new(),
+            users,
         };
         for (schema, name, columns) in system_tables() {
             let _ = catalog.create_table_direct(schema, name, columns);
         }
+        // Register `dql_catalog.dql_users` under a reserved high table_id so existing v1/v2
+        // user table IDs (starting at 4) never collide on upgrade.
+        let users_table = TableSchema {
+            table_id: SYS_USERS_TABLE_ID,
+            schema_name: "dql_catalog".to_string(),
+            name: "dql_users".to_string(),
+            created_at: 0,
+            storage_format: "system".to_string(),
+            row_count_estimate: 1,
+            schema_version: 1,
+            columns: vec![
+                system_column(1, "username", DataType::Text, false),
+                system_column(2, "role", DataType::Text, false),
+                system_column(3, "has_password", DataType::Bool, false),
+                system_column(4, "is_locked", DataType::Bool, false),
+                system_column(5, "created_at", DataType::Timestamp, false),
+            ],
+            pages: Vec::new(),
+            primary_key_columns: vec![1],
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+            stats: TableStats::default(),
+        };
+        let key = ("dql_catalog".to_string(), "dql_users".to_string());
+        catalog.tables_by_id.insert(SYS_USERS_TABLE_ID, key.clone());
+        catalog.tables_by_name.insert(key, users_table);
         catalog
     }
 
@@ -414,6 +448,113 @@ impl Catalog {
         }
     }
 
+    pub fn lookup_user(&self, username: &str) -> Option<&UserSchema> {
+        self.users.get(&username.to_ascii_lowercase())
+    }
+
+    pub fn all_users(&self) -> impl Iterator<Item = &UserSchema> {
+        self.users.values()
+    }
+
+    fn unlocked_superadmin_count(&self) -> usize {
+        self.users
+            .values()
+            .filter(|u| u.role == RoleLevel::SuperAdmin && !u.is_locked)
+            .count()
+    }
+
+    pub fn create_user(&mut self, mut user: UserSchema, if_not_exists: bool) -> DqlResult<bool> {
+        user.username = user.username.to_ascii_lowercase();
+        if self.users.contains_key(&user.username) {
+            if if_not_exists {
+                return Ok(false);
+            }
+            return Err(dql_err!(
+                ErrorCode::DuplicateObject,
+                "catalog::create_user",
+                "user '{}' already exists",
+                user.username
+            ));
+        }
+        self.users.insert(user.username.clone(), user);
+        Ok(true)
+    }
+
+    pub fn alter_user(
+        &mut self,
+        username: &str,
+        password: Option<PasswordAuth>,
+        role: Option<RoleLevel>,
+        locked: Option<bool>,
+    ) -> DqlResult<()> {
+        let key = username.to_ascii_lowercase();
+        let superadmins = self.unlocked_superadmin_count();
+        let user = self.users.get_mut(&key).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::NotFound,
+                "catalog::alter_user",
+                "user '{}' does not exist",
+                username
+            )
+        })?;
+        let was_active_super = user.role == RoleLevel::SuperAdmin && !user.is_locked;
+        let next_role = role.unwrap_or(user.role);
+        let next_locked = locked.unwrap_or(user.is_locked);
+        if was_active_super
+            && (next_role != RoleLevel::SuperAdmin || next_locked)
+            && superadmins <= 1
+        {
+            return Err(dql_err!(
+                ErrorCode::ConstraintViolation,
+                "catalog::alter_user",
+                "cannot demote or lock the last active SUPERADMIN user '{}'",
+                user.username
+            ));
+        }
+        if let Some(pw) = password {
+            user.password = pw;
+        }
+        user.role = next_role;
+        user.is_locked = next_locked;
+        Ok(())
+    }
+
+    pub fn drop_user(&mut self, username: &str, if_exists: bool) -> DqlResult<bool> {
+        let key = username.to_ascii_lowercase();
+        if key == DEFAULT_ROOT_USER {
+            return Err(dql_err!(
+                ErrorCode::PermissionDenied,
+                "catalog::drop_user",
+                "built-in user '{}' cannot be dropped",
+                DEFAULT_ROOT_USER
+            ));
+        }
+        let Some(existing) = self.users.get(&key) else {
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(dql_err!(
+                ErrorCode::NotFound,
+                "catalog::drop_user",
+                "user '{}' does not exist",
+                username
+            ));
+        };
+        if existing.role == RoleLevel::SuperAdmin
+            && !existing.is_locked
+            && self.unlocked_superadmin_count() <= 1
+        {
+            return Err(dql_err!(
+                ErrorCode::ConstraintViolation,
+                "catalog::drop_user",
+                "cannot drop the last active SUPERADMIN user '{}'",
+                key
+            ));
+        }
+        self.users.remove(&key);
+        Ok(true)
+    }
+
     /// Persist catalog atomically (write temp file -> fdatasync -> rename) with CRC32C checksum.
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> DqlResult<()> {
         let path = path.as_ref();
@@ -440,6 +581,11 @@ impl Catalog {
                         e
                     )
                 })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
             file.write_all(&encoded).map_err(|e| {
                 dql_err!(ErrorCode::IoError, "catalog::save", "write failed: {}", e)
             })?;
@@ -464,7 +610,7 @@ impl Catalog {
 
     fn encode_binary(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1024);
-        out.extend_from_slice(&CATALOG_MAGIC_V2.to_le_bytes());
+        out.extend_from_slice(&CATALOG_MAGIC_V3.to_le_bytes());
         out.extend_from_slice(&self.next_table_id.to_le_bytes());
         out.extend_from_slice(&self.next_index_id.to_le_bytes());
 
@@ -545,6 +691,33 @@ impl Catalog {
             out.extend_from_slice(&seq.owned_by_column_id.to_le_bytes());
         }
 
+        // Catalog v3: persisted users & SCRAM-SHA-256 verifiers
+        out.extend_from_slice(&(self.users.len() as u32).to_le_bytes());
+        for u in self.users.values() {
+            encode_str(&u.username, &mut out);
+            out.push(u.role.to_u8());
+            out.push(u8::from(u.is_locked));
+            out.extend_from_slice(&u.created_at.to_le_bytes());
+            match &u.password {
+                PasswordAuth::Empty => {
+                    out.push(0);
+                }
+                PasswordAuth::ScramSha256 {
+                    iterations,
+                    salt,
+                    stored_key,
+                    server_key,
+                } => {
+                    out.push(1);
+                    out.extend_from_slice(&iterations.to_le_bytes());
+                    out.extend_from_slice(&(salt.len() as u32).to_le_bytes());
+                    out.extend_from_slice(salt);
+                    out.extend_from_slice(stored_key);
+                    out.extend_from_slice(server_key);
+                }
+            }
+        }
+
         let checksum = crc32c(&out);
         out.extend_from_slice(&checksum.to_le_bytes());
         out
@@ -570,9 +743,10 @@ impl Catalog {
         }
         let mut cursor = 0usize;
         let magic = read_u32(body, &mut cursor)?;
-        let is_v2 = match magic {
-            CATALOG_MAGIC_V1 => false,
-            CATALOG_MAGIC_V2 => true,
+        let version = match magic {
+            CATALOG_MAGIC_V1 => 1u8,
+            CATALOG_MAGIC_V2 => 2u8,
+            CATALOG_MAGIC_V3 => 3u8,
             _ => {
                 return Err(dql_err!(
                     ErrorCode::CatalogError,
@@ -582,6 +756,7 @@ impl Catalog {
                 ));
             }
         };
+        let is_v2 = version >= 2;
         let mut catalog = Self::bootstrap();
         let saved_next_table = read_u32(body, &mut cursor)?;
         let saved_next_index = read_u32(body, &mut cursor)?;
@@ -744,6 +919,75 @@ impl Catalog {
                     owned_by_table_id,
                     owned_by_column_id,
                 }))?;
+            }
+        }
+
+        if version >= 3 {
+            let user_count = read_u32(body, &mut cursor)? as usize;
+            let mut decoded_users = BTreeMap::new();
+            for _ in 0..user_count {
+                let username = read_str(body, &mut cursor)?.to_ascii_lowercase();
+                let role_byte = read_u8(body, &mut cursor)?;
+                let role = RoleLevel::from_u8(role_byte).ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::CatalogError,
+                        "catalog::decode",
+                        "invalid user role tag {}",
+                        role_byte
+                    )
+                })?;
+                let is_locked = read_u8(body, &mut cursor)? != 0;
+                let created_at = read_u64(body, &mut cursor)?;
+                let pw_tag = read_u8(body, &mut cursor)?;
+                let password = match pw_tag {
+                    0 => PasswordAuth::Empty,
+                    1 => {
+                        let iterations = read_u32(body, &mut cursor)?;
+                        let salt_len = read_u32(body, &mut cursor)? as usize;
+                        if cursor + salt_len + 64 > body.len() {
+                            return Err(dql_err!(
+                                ErrorCode::CatalogError,
+                                "catalog::decode",
+                                "truncated SCRAM verifier"
+                            ));
+                        }
+                        let salt = body[cursor..cursor + salt_len].to_vec();
+                        cursor += salt_len;
+                        let mut stored_key = [0u8; 32];
+                        stored_key.copy_from_slice(&body[cursor..cursor + 32]);
+                        cursor += 32;
+                        let mut server_key = [0u8; 32];
+                        server_key.copy_from_slice(&body[cursor..cursor + 32]);
+                        cursor += 32;
+                        PasswordAuth::ScramSha256 {
+                            iterations,
+                            salt,
+                            stored_key,
+                            server_key,
+                        }
+                    }
+                    other => {
+                        return Err(dql_err!(
+                            ErrorCode::CatalogError,
+                            "catalog::decode",
+                            "invalid password auth tag {}",
+                            other
+                        ));
+                    }
+                };
+                decoded_users.insert(
+                    username.clone(),
+                    UserSchema {
+                        username,
+                        role,
+                        password,
+                        is_locked,
+                        created_at,
+                    },
+                );
+            }
+            if !decoded_users.is_empty() {
+                catalog.users = decoded_users;
             }
         }
         Ok(catalog)

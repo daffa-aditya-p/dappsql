@@ -3289,7 +3289,9 @@ fn infer_func_return_type(name: &str, args: &[TypedExpr]) -> DqlResult<DataType>
                 .unwrap_or(DataType::Text))
         }
         "UPPER" | "LOWER" | "SUBSTR" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE"
-        | "CONCAT" | "LEFT" | "RIGHT" | "STRING_AGG" | "VERSION" => Ok(DataType::Text),
+        | "CONCAT" | "LEFT" | "RIGHT" | "STRING_AGG" | "VERSION" | "CURRENT_USER" => {
+            Ok(DataType::Text)
+        }
         "NOW" | "CURRENT_TIMESTAMP" => Ok(DataType::Timestamp),
         "CURRENT_DATE" => Ok(DataType::Date),
         _ => Err(dql_err!(

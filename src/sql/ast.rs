@@ -1,4 +1,5 @@
 use crate::{
+    auth::RoleLevel,
     mvcc::IsolationLevel,
     types::{DataType, ScalarValue},
 };
@@ -78,10 +79,38 @@ pub enum Statement {
     Vacuum(VacuumStmt),
     Checkpoint,
     ShowTables,
+    ShowUsers,
     DescribeTable(ObjectName),
     SetSession { name: String, value: String },
     ShowParam(String),
     DiscardAll,
+    CreateUser(CreateUserStmt),
+    AlterUser(AlterUserStmt),
+    DropUser(DropUserStmt),
+    GrantRole { role: RoleLevel, username: String },
+    RevokeRole { role: RoleLevel, username: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateUserStmt {
+    pub if_not_exists: bool,
+    pub username: String,
+    pub password: Option<String>,
+    pub role: RoleLevel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterUserStmt {
+    pub username: String,
+    pub password: Option<String>,
+    pub role: Option<RoleLevel>,
+    pub locked: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropUserStmt {
+    pub if_exists: bool,
+    pub username: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod catalog;
 pub mod checksum;
 pub mod config;
@@ -13,6 +14,7 @@ pub mod storage;
 pub mod types;
 pub mod wal;
 
+pub use auth::{PasswordAuth, RoleLevel, UserSchema};
 pub use config::DatabaseConfig;
 pub use engine::{Database, QueryResult, Session};
 pub use error::{DqlError, DqlResult, ErrorCode};

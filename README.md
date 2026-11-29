@@ -67,14 +67,14 @@ DappsQL runs in two modes:
 ### CLI
 
 ```bash
-# Initialize a persistent database directory
+# Initialize a persistent database directory (optional --root-password sets initial root password)
 dappsql init --data ./mydb
 
 # Start the PostgreSQL-wire TCP server (SIGINT/SIGTERM triggers graceful drain + checkpoint)
 dappsql serve --host 127.0.0.1 --port 5432 --data ./mydb --buffer-pool-mb 256 --workers 4
 
 # Interactive SQL shell (omit --data for in-memory mode)
-dappsql repl --data ./mydb
+dappsql repl --data ./mydb -U root
 
 # One-shot SQL from argument, file (-f), or stdin with table/csv/json output
 dappsql exec --data ./mydb "SELECT 1 + 1 AS two;"
@@ -92,15 +92,17 @@ dappsql bench
 dappsql bench-prod --users 100000 --orders 300000
 ```
 
-Inside `dappsql repl`, meta-commands include `\dt` (tables), `\di` (indexes), `\d <table>` (describe), `\i <file.sql>` (run file), `\format table|csv|json`, `\timing`, `\checkpoint`, `\status`, `\?`, and `\q`.
+Inside `dappsql repl`, meta-commands include `\dt` (tables), `\di` (indexes), `\du` (users and roles), `\d <table>` (describe), `\i <file.sql>` (run file), `\format table|csv|json`, `\timing`, `\checkpoint`, `\status`, `\?`, and `\q`.
 
-CLI flags also fall back to environment variables: `DAPPSQL_DATA`, `DAPPSQL_HOST`, `DAPPSQL_PORT`, `DAPPSQL_BUFFER_POOL_MB`, `DAPPSQL_WORK_MEM_MB`, `DAPPSQL_WORKERS`, and `DAPPSQL_MAX_CONNECTIONS`.
+CLI flags also fall back to environment variables: `DAPPSQL_DATA`, `DAPPSQL_HOST`, `DAPPSQL_PORT`, `DAPPSQL_USER`, `DAPPSQL_PASSWORD`, `DAPPSQL_ROOT_PASSWORD`, `DAPPSQL_BUFFER_POOL_MB`, `DAPPSQL_WORK_MEM_MB`, `DAPPSQL_WORKERS`, and `DAPPSQL_MAX_CONNECTIONS`.
 
 ### Docker and systemd
 
 ```bash
 docker build -t dappsql .
-docker run -d --name dappsql -p 5432:5432 -v dappsql_data:/var/lib/dappsql dappsql
+docker run -d --name dappsql -p 5432:5432 \
+  -e DAPPSQL_ROOT_PASSWORD="change_me_in_production" \
+  -v dappsql_data:/var/lib/dappsql dappsql
 ```
 
 A hardened systemd unit file is provided at [deploy/dappsql.service](deploy/dappsql.service):
@@ -114,17 +116,63 @@ sudo systemctl enable --now dappsql
 
 ### Connecting over PostgreSQL Wire Protocol
 
+A fresh database starts with a default `root` (`SUPERADMIN`) account with an empty password, restricted to localhost (`127.0.0.1` / `::1`) until you set a password.
+
 ```bash
-psql -h 127.0.0.1 -p 5432 -U postgres
+# Default localhost login (before setting a password)
+psql -h 127.0.0.1 -p 5432 -U root
+
+# After setting a password (authenticates via SCRAM-SHA-256)
+PGPASSWORD='strong-password' psql -h 127.0.0.1 -p 5432 -U root
 ```
 
 ```python
 import psycopg2
 
-conn = psycopg2.connect(host="127.0.0.1", port=5432, user="postgres", dbname="dappsql")
+conn = psycopg2.connect(
+    host="127.0.0.1",
+    port=5432,
+    user="root",
+    password="",  # or your SCRAM-SHA-256 password once configured
+    dbname="dappsql",
+)
 cur = conn.cursor()
 cur.execute("SELECT id, name FROM users WHERE id = %s", (1,))
 print(cur.fetchall())
+```
+
+### Authentication and Access Control
+
+`PgWireServer` implements RFC 7677 **SCRAM-SHA-256** authentication in pure Rust (`std` only) with role-based access control:
+
+- **Default account**: `root` (`SUPERADMIN`) with an empty password on initial setup. Empty-password TCP logins are accepted strictly from loopback (`127.0.0.1` / `::1`); remote peers receive SQLSTATE `28000` until a password is set via `ALTER USER root WITH PASSWORD '...'` or `DAPPSQL_ROOT_PASSWORD`.
+- **Credential storage**: Passwords are stretched with 4,096-iteration PBKDF2-HMAC-SHA-256 and 16-byte CSPRNG salts (`/dev/urandom` on Unix, Win32 `BCryptGenRandom` on Windows). Only `(iterations, salt, StoredKey, ServerKey)` are persisted in `catalog.bin` (`0600` on Unix); plaintext passwords are never stored or transmitted during SCRAM logins.
+- **Fast, hardened login path**: Server-side SCRAM verification performs 3 SHA-256/HMAC evaluations in constant time (< 3 us), unknown usernames execute a constant-time dummy SCRAM round to prevent username enumeration, and failed attempts trigger a per-(IP, user) exponential backoff throttle.
+- **Role hierarchy** (enforced per statement with instant live-session revocation on `ALTER`/`DROP`/`GRANT`/`REVOKE`):
+  - `SUPERADMIN`: unrestricted access, including creating/modifying/dropping `ADMIN` and `SUPERADMIN` accounts.
+  - `ADMIN`: full schema DDL (`CREATE`/`ALTER`/`DROP TABLE`, indexes), maintenance (`VACUUM`, `ANALYZE`, `CHECKPOINT`), `SHOW USERS`, and managing `READWRITE`/`READONLY` accounts.
+  - `READWRITE`: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, sequences, transactions, and changing own password.
+  - `READONLY`: `SELECT`, `EXPLAIN`, `SHOW TABLES`, `DESCRIBE`, and changing own password.
+
+```sql
+-- Secure the default root account
+ALTER USER root WITH PASSWORD 'strong-root-secret';
+
+-- Create additional accounts (both MySQL and PostgreSQL syntax supported)
+CREATE USER ops_super IDENTIFIED BY 'super-secret' ROLE SUPERADMIN;
+CREATE USER db_admin  WITH PASSWORD 'admin-secret' ADMIN;
+CREATE USER app_svc   IDENTIFIED BY 'app-secret'   ROLE READWRITE;
+CREATE USER bi_reader WITH PASSWORD 'ro-secret'    READONLY;
+
+-- Manage roles, lock/unlock accounts, and inspect users
+GRANT ADMIN TO app_svc;
+REVOKE ADMIN FROM app_svc;
+ALTER USER bi_reader LOCK;
+ALTER USER bi_reader UNLOCK;
+DROP USER IF EXISTS bi_reader;
+
+SHOW USERS;
+SELECT CURRENT_USER;
 ```
 
 ### Embedding in Rust
@@ -202,6 +250,7 @@ Execution operates on 2048-row columnar `DataBatch` blocks with zero-copy select
 | Queries | `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL` joins, `WITH` (CTEs), `UNION`/`INTERSECT`/`EXCEPT`, correlated and uncorrelated `IN`/`EXISTS`/scalar/derived subqueries, `GROUP BY`/`HAVING`, `ORDER BY`/`LIMIT`/`OFFSET`, `DISTINCT`, `CASE`, `CAST`, `LIKE`/`ILIKE`, `nextval`/`currval`/`setval` |
 | Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, partition and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` with `OVER (PARTITION BY ... ORDER BY ...)` |
 | DML & DDL | `CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX`, `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY` (`ON DELETE`/`ON UPDATE` `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), `NOT NULL`, `DEFAULT`, `CHECK` (column and table-level), `INSERT ... ON CONFLICT DO NOTHING`, `UPDATE`, `DELETE`, `RETURNING` |
+| Users & Auth | `CREATE`/`ALTER`/`DROP USER\|ROLE`, `IDENTIFIED BY`/`PASSWORD`, `ROLE SUPERADMIN\|ADMIN\|READWRITE\|READONLY`, `LOCK`/`UNLOCK`, `GRANT`/`REVOKE`, `SHOW USERS`, `CURRENT_USER`, `dql_catalog.dql_users`, RFC 7677 `SCRAM-SHA-256` |
 | Transactions & ops | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM`, `CHECKPOINT`, `SET`/`SHOW`/`DISCARD`, `dql_catalog.*` system tables |
 
 ## Benchmarks
@@ -254,7 +303,7 @@ When opened with `--data <dir>`, DappsQL writes:
 
 ```text
 <dir>/
-  catalog.bin          atomic catalog snapshot (tables, constraints, indexes, sequences)
+  catalog.bin          atomic catalog v3 snapshot (tables, constraints, indexes, sequences, SCRAM users; mode 0600 on Unix)
   pages.db             fixed-size slotted heap pages
   dappsql.wal          write-ahead log with per-record CRC32C
   indexes/<name>.idx   LSN-stamped B+Tree snapshots written on CHECKPOINT
@@ -265,10 +314,11 @@ When opened with `--data <dir>`, DappsQL writes:
 ```text
 src/
   bin/dappsql.rs         CLI (init, serve, repl, exec, status, checkpoint, backup, info, bench)
+  auth.rs                pure-Rust SHA-256, HMAC, PBKDF2, SCRAM-SHA-256, RBAC roles, AuthThrottle
   checksum.rs            SSE4.2 / ARMv8 / slicing-by-8 CRC32C and FxHashMap
   config.rs              DatabaseConfig and validation
-  catalog.rs             schema metadata, constraints, sequences, catalog v2 persistence
-  engine.rs              Database, Session, parallel scan coordinator, DML/DDL, FK actions
+  catalog.rs             schema metadata, constraints, sequences, users, catalog v3 persistence
+  engine.rs              Database, Session, RBAC enforcement, parallel scans, DML/DDL, FK actions
   mvcc.rs                snapshots, CLOG, savepoints, VACUUM horizon
   wal.rs                 WAL writer, group commit, 3-phase ARIES recovery
   planner.rs             binding, CBO, projection pruning, correlated subqueries, plan formatting
@@ -277,11 +327,12 @@ src/
   storage/               SlottedPage, MVCC record codec, DiskPageStore, ShardedBufferPool
   index/                 BPlusTree, ConcurrentBPlusTree, .idx persistence
   execution/             vectorized operators, window functions, external spill sort
-  protocol/              PostgreSQL wire protocol v3 TCP server
+  protocol/              PostgreSQL wire protocol v3 TCP server with SCRAM-SHA-256 auth
 tests/
   integration.rs         end-to-end SQL, MVCC, ARIES recovery, PG wire, CLI, spill sort tests
   crash_recovery.rs      heavy UPDATE, VACUUM, crash-cycle, and real SIGKILL torture tests
   correctness.rs         index differential oracle, catalog persistence, FK actions, SERIAL, correlated subqueries
+  auth.rs                SCRAM-SHA-256 TCP wire, RBAC hierarchy, live revocation, Catalog v3 & CLI auth tests
 docs/
   page-format.md         binary page, MVCC tuple, and .idx layout
   wal-format.md          binary WAL record format and ARIES phases
@@ -306,7 +357,7 @@ Detailed format notes live in [docs/page-format.md](docs/page-format.md), [docs/
 - `dappsql.wal` grows by append rather than recycling pre-allocated WAL segments, which limits single-statement durable `fsync` write throughput relative to PostgreSQL.
 - B+Tree indexes reside in memory and persist via checkpoint snapshots rather than paging through the buffer pool, so index data must fit in RAM.
 - `NUMERIC`/`DECIMAL` is currently aliased to IEEE-754 `FLOAT64` rather than exact fixed-point decimal arithmetic (planned for v0.4.0).
-- `PgWireServer` uses trust authentication, declines TLS, and decodes extended-query parameters in text format (SCRAM-SHA-256 authentication, binary PG wire parameters for `psycopg3`/`pgx`, and opt-in TLS are planned for v0.4.0). Do not expose it to untrusted networks.
+- `PgWireServer` authenticates via SCRAM-SHA-256 and enforces RBAC, but does not yet terminate TLS natively and decodes extended-query parameters in text format. For public networks, place DappsQL behind a TLS proxy (e.g. stunnel, Envoy, WireGuard, or Tailscale) until native opt-in TLS lands in v0.4.0.
 - Morsel-driven parallelism currently covers sequential scans; hash joins and hash aggregations execute single-threaded over batches.
 
 ## Testing

@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::{
+    auth::{DEFAULT_ROOT_USER, PasswordAuth, RoleLevel, UserSchema},
     catalog::{
         Catalog, ColumnSchema, ColumnStats, ForeignKeySchema, SequenceSchema, TableSchema,
         TableStats,
@@ -364,11 +365,16 @@ pub struct Database {
     inner: Arc<EngineInner>,
 }
 
-/// Per-connection SQL session supporting multi-statement transactions, isolation levels, and savepoints.
+/// Per-connection SQL session supporting multi-statement transactions, isolation levels, savepoints,
+/// and catalog-version-cached RBAC authorization.
 pub struct Session {
     db: Database,
     active_txn: Option<ActiveTransaction>,
     default_isolation: IsolationLevel,
+    current_user: String,
+    cached_catalog_ver: u64,
+    cached_role: RoleLevel,
+    cached_locked: bool,
 }
 
 impl Database {
@@ -492,12 +498,126 @@ impl Database {
         })
     }
 
+    /// Open an embedded session logged in as the default `root` account.
     pub fn new_session(&self) -> Session {
+        let ver = self.inner.catalog_version.load(Ordering::Acquire);
+        let (role, locked) = self
+            .inner
+            .read_catalog()
+            .ok()
+            .and_then(|c| {
+                c.lookup_user(DEFAULT_ROOT_USER)
+                    .map(|u| (u.role, u.is_locked))
+            })
+            .unwrap_or((RoleLevel::SuperAdmin, false));
         Session {
             db: self.clone(),
             active_txn: None,
             default_isolation: IsolationLevel::ReadCommitted,
+            current_user: DEFAULT_ROOT_USER.to_string(),
+            cached_catalog_ver: ver,
+            cached_role: role,
+            cached_locked: locked,
         }
+    }
+
+    /// Open a session authenticated as `username` (used after wire-level SCRAM-SHA-256 verification).
+    pub fn new_session_as(&self, username: &str) -> DqlResult<Session> {
+        let ver = self.inner.catalog_version.load(Ordering::Acquire);
+        let cat = self.inner.read_catalog()?;
+        let user = cat.lookup_user(username).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::AuthFailed,
+                "database::new_session_as",
+                "authentication failed for user '{}'",
+                username
+            )
+        })?;
+        if user.is_locked {
+            return Err(dql_err!(
+                ErrorCode::AuthDenied,
+                "database::new_session_as",
+                "account '{}' is locked",
+                user.username
+            ));
+        }
+        Ok(Session {
+            db: self.clone(),
+            active_txn: None,
+            default_isolation: IsolationLevel::ReadCommitted,
+            current_user: user.username.clone(),
+            cached_catalog_ver: ver,
+            cached_role: user.role,
+            cached_locked: false,
+        })
+    }
+
+    /// Authenticate a user with a plaintext password (for local CLI / embedded APIs) and open a session.
+    pub fn authenticate_password(&self, username: &str, password: &str) -> DqlResult<Session> {
+        let ver = self.inner.catalog_version.load(Ordering::Acquire);
+        let cat = self.inner.read_catalog()?;
+        let Some(user) = cat.lookup_user(username) else {
+            return Err(dql_err!(
+                ErrorCode::AuthFailed,
+                "database::authenticate",
+                "password authentication failed for user '{}'",
+                username
+            ));
+        };
+        if user.is_locked {
+            return Err(dql_err!(
+                ErrorCode::AuthDenied,
+                "database::authenticate",
+                "account '{}' is locked",
+                user.username
+            ));
+        }
+        if !user.password.verify_plaintext(password) {
+            return Err(dql_err!(
+                ErrorCode::AuthFailed,
+                "database::authenticate",
+                "password authentication failed for user '{}'",
+                user.username
+            ));
+        }
+        Ok(Session {
+            db: self.clone(),
+            active_txn: None,
+            default_isolation: IsolationLevel::ReadCommitted,
+            current_user: user.username.clone(),
+            cached_catalog_ver: ver,
+            cached_role: user.role,
+            cached_locked: false,
+        })
+    }
+
+    /// Look up a user record for wire-protocol authentication (`SCRAM-SHA-256`).
+    pub fn lookup_user(&self, username: &str) -> DqlResult<Option<UserSchema>> {
+        Ok(self.inner.read_catalog()?.lookup_user(username).cloned())
+    }
+
+    /// Set the default `root` password if and only if `root` currently has an empty password.
+    /// Returns `true` if updated, `false` if `root` already had a password configured.
+    pub fn set_root_password_if_empty(&self, password: &str) -> DqlResult<bool> {
+        if password.is_empty() {
+            return Ok(false);
+        }
+        let auth = PasswordAuth::from_password(password)?;
+        let _gate = self.inner.lock_write_gate()?;
+        let needs_set = self
+            .inner
+            .read_catalog()?
+            .lookup_user(DEFAULT_ROOT_USER)
+            .is_some_and(|u| !u.password.has_password());
+        if !needs_set {
+            return Ok(false);
+        }
+        self.inner
+            .write_catalog()?
+            .alter_user(DEFAULT_ROOT_USER, Some(auth), None, None)?;
+        self.inner.bump_catalog_version();
+        self.inner.persist_catalog()?;
+        Ok(true)
     }
 
     /// Convenience one-shot SQL execution (auto-commits each statement or runs multi-statement script).
@@ -541,6 +661,225 @@ impl Session {
         self.active_txn.is_some()
     }
 
+    pub fn current_user(&self) -> &str {
+        &self.current_user
+    }
+
+    /// Return this session's current `RoleLevel`, refreshing from the catalog only when
+    /// `catalog_version` changes (1 atomic load + 1 compare on steady-state queries, with
+    /// instant live-session enforcement if the user is locked, demoted, or dropped).
+    pub fn current_role(&mut self) -> DqlResult<RoleLevel> {
+        let ver = self.db.inner.catalog_version.load(Ordering::Acquire);
+        if self.cached_catalog_ver != ver {
+            let cat = self.db.inner.read_catalog()?;
+            match cat.lookup_user(&self.current_user) {
+                Some(u) => {
+                    self.cached_role = u.role;
+                    self.cached_locked = u.is_locked;
+                    self.cached_catalog_ver = ver;
+                }
+                None => {
+                    return Err(dql_err!(
+                        ErrorCode::AuthDenied,
+                        "session::authorize",
+                        "user '{}' no longer exists",
+                        self.current_user
+                    ));
+                }
+            }
+        }
+        if self.cached_locked {
+            return Err(dql_err!(
+                ErrorCode::AuthDenied,
+                "session::authorize",
+                "account '{}' is locked",
+                self.current_user
+            ));
+        }
+        Ok(self.cached_role)
+    }
+
+    fn require_role(&mut self, min_role: RoleLevel, action: &str) -> DqlResult<RoleLevel> {
+        let role = self.current_role()?;
+        if role < min_role {
+            return Err(dql_err!(
+                ErrorCode::PermissionDenied,
+                "session::authorize",
+                "permission denied for {} (user '{}' has role {}, requires {})",
+                action,
+                self.current_user,
+                role.as_str(),
+                min_role.as_str()
+            ));
+        }
+        Ok(role)
+    }
+
+    fn authorize_statement(&mut self, stmt: &Statement) -> DqlResult<RoleLevel> {
+        match stmt {
+            Statement::Begin(_)
+            | Statement::Commit(_)
+            | Statement::Rollback(_)
+            | Statement::Savepoint(_)
+            | Statement::ReleaseSavepoint(_)
+            | Statement::Select(_)
+            | Statement::ShowTables
+            | Statement::ShowParam(_)
+            | Statement::DescribeTable(_)
+            | Statement::SetSession { .. }
+            | Statement::DiscardAll => self.current_role(),
+            Statement::Explain(ex) => self.authorize_statement(&ex.statement),
+            Statement::Insert(_) => self.require_role(RoleLevel::ReadWrite, "INSERT"),
+            Statement::Update(_) => self.require_role(RoleLevel::ReadWrite, "UPDATE"),
+            Statement::Delete(_) => self.require_role(RoleLevel::ReadWrite, "DELETE"),
+            Statement::CreateTable(_) => self.require_role(RoleLevel::Admin, "CREATE TABLE"),
+            Statement::DropTable(_) => self.require_role(RoleLevel::Admin, "DROP TABLE"),
+            Statement::AlterTable(_) => self.require_role(RoleLevel::Admin, "ALTER TABLE"),
+            Statement::TruncateTable(_) => self.require_role(RoleLevel::Admin, "TRUNCATE TABLE"),
+            Statement::CreateIndex(_) => self.require_role(RoleLevel::Admin, "CREATE INDEX"),
+            Statement::DropIndex(_) => self.require_role(RoleLevel::Admin, "DROP INDEX"),
+            Statement::Analyze(_) => self.require_role(RoleLevel::Admin, "ANALYZE"),
+            Statement::Vacuum(_) => self.require_role(RoleLevel::Admin, "VACUUM"),
+            Statement::Checkpoint => self.require_role(RoleLevel::Admin, "CHECKPOINT"),
+            Statement::ShowUsers => self.require_role(RoleLevel::Admin, "SHOW USERS"),
+            Statement::CreateUser(cu) => {
+                if cu.role >= RoleLevel::Admin {
+                    self.require_role(
+                        RoleLevel::SuperAdmin,
+                        "CREATE USER with ADMIN/SUPERADMIN role",
+                    )
+                } else {
+                    self.require_role(RoleLevel::Admin, "CREATE USER")
+                }
+            }
+            Statement::AlterUser(au) => {
+                let is_self_pw_only = au.username.eq_ignore_ascii_case(&self.current_user)
+                    && au.role.is_none()
+                    && au.locked.is_none();
+                if is_self_pw_only {
+                    self.current_role()
+                } else {
+                    let caller = self.require_role(RoleLevel::Admin, "ALTER USER")?;
+                    if caller < RoleLevel::SuperAdmin {
+                        if au.username.eq_ignore_ascii_case(DEFAULT_ROOT_USER) {
+                            return Err(dql_err!(
+                                ErrorCode::PermissionDenied,
+                                "session::authorize",
+                                "only SUPERADMIN can modify user '{}'",
+                                DEFAULT_ROOT_USER
+                            ));
+                        }
+                        if let Some(target_role) = au.role
+                            && target_role >= RoleLevel::Admin
+                        {
+                            return Err(dql_err!(
+                                ErrorCode::PermissionDenied,
+                                "session::authorize",
+                                "only SUPERADMIN can assign role {}",
+                                target_role.as_str()
+                            ));
+                        }
+                        if let Some(existing) =
+                            self.db.inner.read_catalog()?.lookup_user(&au.username)
+                            && existing.role >= RoleLevel::Admin
+                        {
+                            return Err(dql_err!(
+                                ErrorCode::PermissionDenied,
+                                "session::authorize",
+                                "only SUPERADMIN can modify {} user '{}'",
+                                existing.role.as_str(),
+                                existing.username
+                            ));
+                        }
+                    }
+                    Ok(caller)
+                }
+            }
+            Statement::DropUser(du) => {
+                let caller = self.require_role(RoleLevel::Admin, "DROP USER")?;
+                if caller < RoleLevel::SuperAdmin
+                    && let Some(existing) = self.db.inner.read_catalog()?.lookup_user(&du.username)
+                    && existing.role >= RoleLevel::Admin
+                {
+                    return Err(dql_err!(
+                        ErrorCode::PermissionDenied,
+                        "session::authorize",
+                        "only SUPERADMIN can drop {} user '{}'",
+                        existing.role.as_str(),
+                        existing.username
+                    ));
+                }
+                Ok(caller)
+            }
+            Statement::GrantRole { role, username } => {
+                let caller = self.require_role(RoleLevel::Admin, "GRANT")?;
+                if caller < RoleLevel::SuperAdmin {
+                    if *role >= RoleLevel::Admin {
+                        return Err(dql_err!(
+                            ErrorCode::PermissionDenied,
+                            "session::authorize",
+                            "only SUPERADMIN can grant role {}",
+                            role.as_str()
+                        ));
+                    }
+                    if username.eq_ignore_ascii_case(DEFAULT_ROOT_USER) {
+                        return Err(dql_err!(
+                            ErrorCode::PermissionDenied,
+                            "session::authorize",
+                            "only SUPERADMIN can modify user '{}'",
+                            DEFAULT_ROOT_USER
+                        ));
+                    }
+                    if let Some(existing) = self.db.inner.read_catalog()?.lookup_user(username)
+                        && existing.role >= RoleLevel::Admin
+                    {
+                        return Err(dql_err!(
+                            ErrorCode::PermissionDenied,
+                            "session::authorize",
+                            "only SUPERADMIN can modify {} user '{}'",
+                            existing.role.as_str(),
+                            existing.username
+                        ));
+                    }
+                }
+                Ok(caller)
+            }
+            Statement::RevokeRole { role, username } => {
+                let caller = self.require_role(RoleLevel::Admin, "REVOKE")?;
+                if caller < RoleLevel::SuperAdmin {
+                    if *role >= RoleLevel::Admin {
+                        return Err(dql_err!(
+                            ErrorCode::PermissionDenied,
+                            "session::authorize",
+                            "only SUPERADMIN can revoke role {}",
+                            role.as_str()
+                        ));
+                    }
+                    if username.eq_ignore_ascii_case(DEFAULT_ROOT_USER) {
+                        return Err(dql_err!(
+                            ErrorCode::PermissionDenied,
+                            "session::authorize",
+                            "only SUPERADMIN can modify user '{}'",
+                            DEFAULT_ROOT_USER
+                        ));
+                    }
+                    if let Some(existing) = self.db.inner.read_catalog()?.lookup_user(username)
+                        && existing.role >= RoleLevel::Admin
+                    {
+                        return Err(dql_err!(
+                            ErrorCode::PermissionDenied,
+                            "session::authorize",
+                            "only SUPERADMIN can modify {} user '{}'",
+                            existing.role.as_str(),
+                            existing.username
+                        ));
+                    }
+                }
+                Ok(caller)
+            }
+        }
+    }
+
     pub fn execute(&mut self, sql: &str) -> DqlResult<Vec<QueryResult>> {
         self.execute_params(sql, &[])
     }
@@ -575,8 +914,12 @@ impl Session {
                 .ok()
                 .and_then(|c| c.get(ver, trimmed));
             if let Some(plan) = cached_plan {
+                let role = self.current_role()?;
                 let snapshot = self.snapshot_for_read()?;
-                let res = self.db.inner.exec_physical_plan(&plan, &snapshot)?;
+                let res =
+                    self.db
+                        .inner
+                        .exec_physical_plan(&plan, &snapshot, &self.current_user, role)?;
                 if let Some(txn) = &mut self.active_txn {
                     txn.cmd_id += 1;
                 }
@@ -589,6 +932,7 @@ impl Session {
             && statements.len() == 1
             && let Statement::Select(select) = &statements[0]
         {
+            let role = self.current_role()?;
             let ver = self.db.inner.catalog_version.load(Ordering::Acquire);
             let plan = {
                 let catalog = self.db.inner.read_catalog()?;
@@ -599,7 +943,10 @@ impl Session {
                 cache.insert(ver, trimmed.to_string(), Arc::clone(&plan));
             }
             let snapshot = self.snapshot_for_read()?;
-            let res = self.db.inner.exec_physical_plan(&plan, &snapshot)?;
+            let res =
+                self.db
+                    .inner
+                    .exec_physical_plan(&plan, &snapshot, &self.current_user, role)?;
             if let Some(txn) = &mut self.active_txn {
                 txn.cmd_id += 1;
             }
@@ -643,6 +990,32 @@ impl Session {
                 data_type: DataType::Text,
                 nullable: false,
             }])),
+            Statement::ShowUsers => Ok(Some(vec![
+                OutputColumn {
+                    table_alias: None,
+                    name: "username".to_string(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                OutputColumn {
+                    table_alias: None,
+                    name: "role".to_string(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                OutputColumn {
+                    table_alias: None,
+                    name: "has_password".to_string(),
+                    data_type: DataType::Bool,
+                    nullable: false,
+                },
+                OutputColumn {
+                    table_alias: None,
+                    name: "is_locked".to_string(),
+                    data_type: DataType::Bool,
+                    nullable: false,
+                },
+            ])),
             _ => Ok(None),
         }
     }
@@ -652,6 +1025,7 @@ impl Session {
         stmt: &Statement,
         params: &[ScalarValue],
     ) -> DqlResult<QueryResult> {
+        let caller_role = self.authorize_statement(stmt)?;
         match stmt {
             Statement::Begin(b) => {
                 if self.active_txn.is_some() {
@@ -780,7 +1154,13 @@ impl Session {
 
             Statement::Select(select) => {
                 let snapshot = self.snapshot_for_read()?;
-                let res = self.db.inner.exec_select(select, params, &snapshot)?;
+                let res = self.db.inner.exec_select(
+                    select,
+                    params,
+                    &snapshot,
+                    &self.current_user,
+                    caller_role,
+                )?;
                 if let Some(txn) = &mut self.active_txn {
                     txn.cmd_id += 1;
                 }
@@ -789,7 +1169,9 @@ impl Session {
 
             Statement::Explain(ex) => {
                 let snapshot = self.snapshot_for_read()?;
-                self.db.inner.exec_explain(ex, params, &snapshot)
+                self.db
+                    .inner
+                    .exec_explain(ex, params, &snapshot, &self.current_user, caller_role)
             }
 
             Statement::CreateTable(ct) => {
@@ -823,17 +1205,17 @@ impl Session {
                 self.db.inner.exec_drop_index(di)
             }
 
-            Statement::Insert(ins) => {
-                self.with_write_txn(|inner, txn| inner.exec_insert(ins, params, txn))
-            }
+            Statement::Insert(ins) => self.with_write_txn(|inner, txn, user| {
+                inner.exec_insert(ins, params, txn, user, caller_role)
+            }),
 
-            Statement::Update(upd) => {
-                self.with_write_txn(|inner, txn| inner.exec_update(upd, params, txn))
-            }
+            Statement::Update(upd) => self.with_write_txn(|inner, txn, user| {
+                inner.exec_update(upd, params, txn, user, caller_role)
+            }),
 
-            Statement::Delete(del) => {
-                self.with_write_txn(|inner, txn| inner.exec_delete(del, params, txn))
-            }
+            Statement::Delete(del) => self.with_write_txn(|inner, txn, user| {
+                inner.exec_delete(del, params, txn, user, caller_role)
+            }),
 
             Statement::Analyze(an) => {
                 let _gate = self.db.inner.lock_write_gate()?;
@@ -887,6 +1269,14 @@ impl Session {
                     "datestyle" => "ISO, MDY".to_string(),
                     "work_mem" => format!("{}kB", self.db.inner.config.work_mem / 1024),
                     "max_parallel_workers" => self.db.inner.config.effective_workers().to_string(),
+                    "session_authorization" | "current_user" => self.current_user.clone(),
+                    "is_superuser" => {
+                        if caller_role == RoleLevel::SuperAdmin {
+                            "on".to_string()
+                        } else {
+                            "off".to_string()
+                        }
+                    }
                     _ => String::new(),
                 };
                 Ok(QueryResult::Rows {
@@ -938,6 +1328,66 @@ impl Session {
                     })
                     .collect();
                 Ok(QueryResult::Rows { columns, rows })
+            }
+
+            Statement::ShowUsers => {
+                let catalog = self.db.inner.read_catalog()?;
+                let columns = vec![
+                    OutputColumn {
+                        table_alias: None,
+                        name: "username".to_string(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        table_alias: None,
+                        name: "role".to_string(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        table_alias: None,
+                        name: "has_password".to_string(),
+                        data_type: DataType::Bool,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        table_alias: None,
+                        name: "is_locked".to_string(),
+                        data_type: DataType::Bool,
+                        nullable: false,
+                    },
+                ];
+                let rows: Vec<Row> = catalog
+                    .all_users()
+                    .map(|u| {
+                        vec![
+                            ScalarValue::Text(u.username.clone()),
+                            ScalarValue::Text(u.role.as_str().to_string()),
+                            ScalarValue::Bool(u.password.has_password()),
+                            ScalarValue::Bool(u.is_locked),
+                        ]
+                    })
+                    .collect();
+                Ok(QueryResult::Rows { columns, rows })
+            }
+
+            Statement::CreateUser(cu) => self.db.inner.exec_create_user(cu),
+
+            Statement::AlterUser(au) => {
+                self.db
+                    .inner
+                    .exec_alter_user(au, &self.current_user, caller_role)
+            }
+
+            Statement::DropUser(du) => self.db.inner.exec_drop_user(du, caller_role),
+
+            Statement::GrantRole { role, username } => {
+                self.db.inner.exec_grant_role(*role, username, caller_role)
+            }
+
+            Statement::RevokeRole { role, username } => {
+                self.db.inner.exec_revoke_role(*role, username, caller_role)
             }
 
             Statement::DescribeTable(name) => {
@@ -1022,9 +1472,10 @@ impl Session {
 
     fn with_write_txn<F>(&mut self, op: F) -> DqlResult<QueryResult>
     where
-        F: FnOnce(&EngineInner, &mut ActiveTransaction) -> DqlResult<QueryResult>,
+        F: FnOnce(&EngineInner, &mut ActiveTransaction, &str) -> DqlResult<QueryResult>,
     {
         let _gate = self.db.inner.lock_write_gate()?;
+        let current_user = self.current_user.as_str();
         if let Some(txn) = &mut self.active_txn {
             let undo_checkpoint = txn.undo_log.len();
             if txn.isolation == IsolationLevel::ReadCommitted {
@@ -1036,7 +1487,7 @@ impl Session {
             } else {
                 txn.snapshot.current_cmd = txn.cmd_id;
             }
-            match op(&self.db.inner, txn) {
+            match op(&self.db.inner, txn, current_user) {
                 Ok(res) => {
                     txn.cmd_id += 1;
                     Ok(res)
@@ -1063,7 +1514,7 @@ impl Session {
                 })?;
                 txn.last_lsn = lsn;
             }
-            match op(&self.db.inner, &mut txn) {
+            match op(&self.db.inner, &mut txn, current_user) {
                 Ok(res) => {
                     self.db.inner.commit_txn(&mut txn)?;
                     Ok(res)
@@ -1514,6 +1965,222 @@ impl EngineInner {
     }
 
     // -------------------------------------------------------------------------
+    // User & Role Management DDL (SCRAM-SHA-256 + RBAC)
+    // -------------------------------------------------------------------------
+
+    fn exec_create_user(&self, stmt: &CreateUserStmt) -> DqlResult<QueryResult> {
+        let username = stmt.username.trim().to_ascii_lowercase();
+        if username.is_empty()
+            || username.len() > 64
+            || !username
+                .bytes()
+                .all(|b| (0x21..=0x7E).contains(&b) && b != b',' && b != b'=')
+        {
+            return Err(dql_err!(
+                ErrorCode::ParseError,
+                "engine::create_user",
+                "invalid username '{}' (must be 1..64 printable ASCII characters without spaces, ',' or '=')",
+                stmt.username
+            ));
+        }
+        // Compute PBKDF2-HMAC-SHA-256 verifier BEFORE acquiring write_gate so concurrent writers
+        // and readers are never stalled during key stretching.
+        let password = match &stmt.password {
+            Some(pw) => PasswordAuth::from_password(pw)?,
+            None => PasswordAuth::Empty,
+        };
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let user = UserSchema {
+            username,
+            role: stmt.role,
+            password,
+            is_locked: false,
+            created_at,
+        };
+        let _gate = self.lock_write_gate()?;
+        let created = self
+            .write_catalog()?
+            .create_user(user, stmt.if_not_exists)?;
+        if created {
+            self.bump_catalog_version();
+            self.persist_catalog()?;
+        }
+        Ok(QueryResult::Affected {
+            command_tag: "CREATE USER".to_string(),
+            rows_affected: u64::from(created),
+        })
+    }
+
+    fn exec_alter_user(
+        &self,
+        stmt: &AlterUserStmt,
+        caller_user: &str,
+        caller_role: RoleLevel,
+    ) -> DqlResult<QueryResult> {
+        let password = stmt
+            .password
+            .as_deref()
+            .map(PasswordAuth::from_password)
+            .transpose()?;
+        let _gate = self.lock_write_gate()?;
+        let is_self_pw_only = stmt.username.eq_ignore_ascii_case(caller_user)
+            && stmt.role.is_none()
+            && stmt.locked.is_none();
+        if !is_self_pw_only && caller_role < RoleLevel::SuperAdmin {
+            let cat = self.read_catalog()?;
+            if let Some(existing) = cat.lookup_user(&stmt.username)
+                && existing.role >= RoleLevel::Admin
+            {
+                return Err(dql_err!(
+                    ErrorCode::PermissionDenied,
+                    "engine::alter_user",
+                    "only SUPERADMIN can modify {} user '{}'",
+                    existing.role.as_str(),
+                    existing.username
+                ));
+            }
+        }
+        self.write_catalog()?
+            .alter_user(&stmt.username, password, stmt.role, stmt.locked)?;
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+        Ok(QueryResult::Affected {
+            command_tag: "ALTER USER".to_string(),
+            rows_affected: 1,
+        })
+    }
+
+    fn exec_drop_user(
+        &self,
+        stmt: &DropUserStmt,
+        caller_role: RoleLevel,
+    ) -> DqlResult<QueryResult> {
+        let _gate = self.lock_write_gate()?;
+        if caller_role < RoleLevel::SuperAdmin {
+            let cat = self.read_catalog()?;
+            if let Some(existing) = cat.lookup_user(&stmt.username)
+                && existing.role >= RoleLevel::Admin
+            {
+                return Err(dql_err!(
+                    ErrorCode::PermissionDenied,
+                    "engine::drop_user",
+                    "only SUPERADMIN can drop {} user '{}'",
+                    existing.role.as_str(),
+                    existing.username
+                ));
+            }
+        }
+        let dropped = self
+            .write_catalog()?
+            .drop_user(&stmt.username, stmt.if_exists)?;
+        if dropped {
+            self.bump_catalog_version();
+            self.persist_catalog()?;
+        }
+        Ok(QueryResult::Affected {
+            command_tag: "DROP USER".to_string(),
+            rows_affected: u64::from(dropped),
+        })
+    }
+
+    fn exec_grant_role(
+        &self,
+        role: RoleLevel,
+        username: &str,
+        caller_role: RoleLevel,
+    ) -> DqlResult<QueryResult> {
+        let _gate = self.lock_write_gate()?;
+        let next_role = {
+            let cat = self.read_catalog()?;
+            let existing = cat.lookup_user(username).ok_or_else(|| {
+                dql_err!(
+                    ErrorCode::NotFound,
+                    "engine::grant",
+                    "user '{}' does not exist",
+                    username
+                )
+            })?;
+            if caller_role < RoleLevel::SuperAdmin
+                && (role >= RoleLevel::Admin
+                    || existing.role >= RoleLevel::Admin
+                    || existing.username == DEFAULT_ROOT_USER)
+            {
+                return Err(dql_err!(
+                    ErrorCode::PermissionDenied,
+                    "engine::grant",
+                    "only SUPERADMIN can grant {} or modify {} user '{}'",
+                    role.as_str(),
+                    existing.role.as_str(),
+                    existing.username
+                ));
+            }
+            existing.role.max(role)
+        };
+        self.write_catalog()?
+            .alter_user(username, None, Some(next_role), None)?;
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+        Ok(QueryResult::Affected {
+            command_tag: "GRANT".to_string(),
+            rows_affected: 1,
+        })
+    }
+
+    fn exec_revoke_role(
+        &self,
+        role: RoleLevel,
+        username: &str,
+        caller_role: RoleLevel,
+    ) -> DqlResult<QueryResult> {
+        let _gate = self.lock_write_gate()?;
+        let next_role = {
+            let cat = self.read_catalog()?;
+            let existing = cat.lookup_user(username).ok_or_else(|| {
+                dql_err!(
+                    ErrorCode::NotFound,
+                    "engine::revoke",
+                    "user '{}' does not exist",
+                    username
+                )
+            })?;
+            if caller_role < RoleLevel::SuperAdmin
+                && (role >= RoleLevel::Admin
+                    || existing.role >= RoleLevel::Admin
+                    || existing.username == DEFAULT_ROOT_USER)
+            {
+                return Err(dql_err!(
+                    ErrorCode::PermissionDenied,
+                    "engine::revoke",
+                    "only SUPERADMIN can revoke {} or modify {} user '{}'",
+                    role.as_str(),
+                    existing.role.as_str(),
+                    existing.username
+                ));
+            }
+            if existing.role >= role {
+                match role {
+                    RoleLevel::SuperAdmin => RoleLevel::Admin,
+                    RoleLevel::Admin => RoleLevel::ReadWrite,
+                    RoleLevel::ReadWrite | RoleLevel::ReadOnly => RoleLevel::ReadOnly,
+                }
+            } else {
+                existing.role
+            }
+        };
+        self.write_catalog()?
+            .alter_user(username, None, Some(next_role), None)?;
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+        Ok(QueryResult::Affected {
+            command_tag: "REVOKE".to_string(),
+            rows_affected: 1,
+        })
+    }
+
+    // -------------------------------------------------------------------------
     // SELECT & EXPLAIN (100% Shared-Lock Multi-Core Concurrent Execution!)
     // -------------------------------------------------------------------------
 
@@ -1522,19 +2189,23 @@ impl EngineInner {
         select: &SelectStmt,
         params: &[ScalarValue],
         snapshot: &Snapshot,
+        current_user: &str,
+        current_role: RoleLevel,
     ) -> DqlResult<QueryResult> {
         let plan = {
             let catalog = self.read_catalog()?;
             let mut planner = QueryPlanner::with_params(&catalog, params);
             planner.plan_select(select)?
         };
-        self.exec_physical_plan(&plan, snapshot)
+        self.exec_physical_plan(&plan, snapshot, current_user, current_role)
     }
 
     fn exec_physical_plan(
         &self,
         plan: &PhysicalPlan,
         snapshot: &Snapshot,
+        current_user: &str,
+        current_role: RoleLevel,
     ) -> DqlResult<QueryResult> {
         let columns = plan.schema().to_vec();
         let opts = ExecOptions {
@@ -1544,6 +2215,8 @@ impl EngineInner {
         let ds = StorageDataSource {
             inner: self,
             snapshot,
+            current_user,
+            current_role,
         };
         let batches = execute_plan_with_options(plan, &ds, opts)?;
         let rows = flatten_batches(&batches);
@@ -1555,6 +2228,8 @@ impl EngineInner {
         ex: &ExplainStmt,
         params: &[ScalarValue],
         snapshot: &Snapshot,
+        current_user: &str,
+        current_role: RoleLevel,
     ) -> DqlResult<QueryResult> {
         let Statement::Select(select) = ex.statement.as_ref() else {
             return Err(dql_err!(
@@ -1579,6 +2254,8 @@ impl EngineInner {
             let ds = StorageDataSource {
                 inner: self,
                 snapshot,
+                current_user,
+                current_role,
             };
             let batches = execute_plan_with_options(&plan, &ds, opts)?;
             let elapsed = start.elapsed();
@@ -2060,6 +2737,8 @@ impl EngineInner {
         stmt: &InsertStmt,
         params: &[ScalarValue],
         txn: &mut ActiveTransaction,
+        current_user: &str,
+        current_role: RoleLevel,
     ) -> DqlResult<QueryResult> {
         let (schema_name, table_name) = stmt.table.schema_and_name();
         let (table, table_indexes) = {
@@ -2089,6 +2768,8 @@ impl EngineInner {
         let data_source = StorageDataSource {
             inner: self,
             snapshot: &snap,
+            current_user,
+            current_role,
         };
 
         let raw_rows: Vec<Vec<Option<ScalarValue>>> = match &stmt.source {
@@ -2118,7 +2799,7 @@ impl EngineInner {
                     selection: None,
                 };
                 let mut rows = Vec::with_capacity(bound_rows.len());
-                for brow in bound_rows {
+                for brow in &bound_rows {
                     let mut vals = Vec::with_capacity(brow.len());
                     for expr_opt in brow {
                         match expr_opt {
@@ -2137,7 +2818,7 @@ impl EngineInner {
                 rows
             }
             InsertSource::Select(sel) => self
-                .exec_select(sel, params, &snap)?
+                .exec_select(sel, params, &snap, current_user, current_role)?
                 .into_rows()?
                 .into_iter()
                 .map(|r| r.into_iter().map(Some).collect())
@@ -2264,6 +2945,8 @@ impl EngineInner {
         stmt: &UpdateStmt,
         params: &[ScalarValue],
         txn: &mut ActiveTransaction,
+        current_user: &str,
+        current_role: RoleLevel,
     ) -> DqlResult<QueryResult> {
         let (schema_name, table_name) = stmt.table.schema_and_name();
         let (table, table_indexes) = {
@@ -2328,6 +3011,8 @@ impl EngineInner {
         let data_source = StorageDataSource {
             inner: self,
             snapshot: &snap,
+            current_user,
+            current_role,
         };
         let matching = self.scan_matching_tuples(
             &table,
@@ -2335,6 +3020,8 @@ impl EngineInner {
             &row_schema,
             bound_where.as_ref(),
             &snap,
+            current_user,
+            current_role,
         )?;
 
         let rec_schema = RecordSchema::new(table.columns.clone());
@@ -2401,6 +3088,8 @@ impl EngineInner {
         stmt: &DeleteStmt,
         params: &[ScalarValue],
         txn: &mut ActiveTransaction,
+        current_user: &str,
+        current_role: RoleLevel,
     ) -> DqlResult<QueryResult> {
         let (schema_name, table_name) = stmt.table.schema_and_name();
         let (table, table_indexes) = {
@@ -2453,6 +3142,8 @@ impl EngineInner {
             &row_schema,
             bound_where.as_ref(),
             &snap,
+            current_user,
+            current_role,
         )?;
 
         let has_referencing_fks = !self
@@ -3521,6 +4212,7 @@ impl EngineInner {
 
     /// O(log N) B+Tree fast-path for `UPDATE`/`DELETE WHERE indexed_col = literal`, falling back to
     /// sequential scan when no equality index matches.
+    #[allow(clippy::too_many_arguments)]
     fn scan_matching_tuples(
         &self,
         table: &TableSchema,
@@ -3528,11 +4220,15 @@ impl EngineInner {
         row_schema: &[OutputColumn],
         predicate: Option<&TypedExpr>,
         snap: &Snapshot,
+        current_user: &str,
+        current_role: RoleLevel,
     ) -> DqlResult<Vec<(TupleId, Row)>> {
         let rec_schema = RecordSchema::new(table.columns.clone());
         let data_source = StorageDataSource {
             inner: self,
             snapshot: snap,
+            current_user,
+            current_role,
         };
         let mut results = Vec::new();
 
@@ -3734,11 +4430,14 @@ impl EngineInner {
         })
     }
 
-    /// Generate virtual system table rows for `dql_catalog.dql_tables`, `dql_columns`, `dql_indexes`.
+    /// Generate virtual system table rows for `dql_catalog.dql_tables`, `dql_columns`,
+    /// `dql_indexes`, and `dql_users`.
     fn system_table_batch(
         &self,
         table: &TableSchema,
         projection: &[usize],
+        current_user: &str,
+        current_role: RoleLevel,
     ) -> DqlResult<DataBatch> {
         let cat = self.read_catalog()?;
         let all_rows: Vec<Row> = match table.name.as_str() {
@@ -3783,6 +4482,19 @@ impl EngineInner {
                         ScalarValue::Bool(i.is_unique),
                         ScalarValue::Bool(i.is_primary),
                         ScalarValue::Text(format!("{:?}", i.column_ids)),
+                    ]
+                })
+                .collect(),
+            "dql_users" => cat
+                .all_users()
+                .filter(|u| current_role >= RoleLevel::Admin || u.username == current_user)
+                .map(|u| {
+                    vec![
+                        ScalarValue::Text(u.username.clone()),
+                        ScalarValue::Text(u.role.as_str().to_string()),
+                        ScalarValue::Bool(u.password.has_password()),
+                        ScalarValue::Bool(u.is_locked),
+                        ScalarValue::Timestamp(u.created_at as i64),
                     ]
                 })
                 .collect(),
@@ -3880,6 +4592,8 @@ fn scan_page_slice_into(
 struct StorageDataSource<'a> {
     inner: &'a EngineInner,
     snapshot: &'a Snapshot,
+    current_user: &'a str,
+    current_role: RoleLevel,
 }
 
 impl<'a> TableDataSource for StorageDataSource<'a> {
@@ -3902,7 +4616,12 @@ impl<'a> TableDataSource for StorageDataSource<'a> {
         if table.schema_name == "dql_catalog" {
             let table_owned = table.clone();
             drop(catalog);
-            let batch = self.inner.system_table_batch(&table_owned, projection)?;
+            let batch = self.inner.system_table_batch(
+                &table_owned,
+                projection,
+                self.current_user,
+                self.current_role,
+            )?;
             return Ok(if batch.is_empty() {
                 Vec::new()
             } else {
@@ -4153,6 +4872,15 @@ impl<'a> TableDataSource for StorageDataSource<'a> {
     }
 
     fn nextval(&self, name: &str) -> DqlResult<i64> {
+        if self.current_role < RoleLevel::ReadWrite {
+            return Err(dql_err!(
+                ErrorCode::PermissionDenied,
+                "storage::nextval",
+                "permission denied for nextval (user '{}' has role {}, requires READWRITE)",
+                self.current_user,
+                self.current_role.as_str()
+            ));
+        }
         self.inner.write_catalog()?.nextval(name)
     }
 
@@ -4161,7 +4889,20 @@ impl<'a> TableDataSource for StorageDataSource<'a> {
     }
 
     fn setval(&self, name: &str, value: i64, is_called: bool) -> DqlResult<i64> {
+        if self.current_role < RoleLevel::ReadWrite {
+            return Err(dql_err!(
+                ErrorCode::PermissionDenied,
+                "storage::setval",
+                "permission denied for setval (user '{}' has role {}, requires READWRITE)",
+                self.current_user,
+                self.current_role.as_str()
+            ));
+        }
         self.inner.write_catalog()?.setval(name, value, is_called)
+    }
+
+    fn current_user(&self) -> &str {
+        self.current_user
     }
 }
 

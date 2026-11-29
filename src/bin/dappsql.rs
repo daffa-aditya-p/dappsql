@@ -13,7 +13,9 @@ use std::{
 
 use dappsql::{
     Database, DatabaseConfig, PgWireServer, QueryResult,
+    auth::DEFAULT_ROOT_USER,
     checksum::{crc32c, crc32c_backend_name, crc32c_hw_available},
+    protocol::pgwire::is_loopback_peer,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -143,6 +145,7 @@ fn canonical_flag(raw: &str) -> &str {
         "-d" => "--data",
         "-H" => "--host",
         "-p" => "--port",
+        "-U" => "--user",
         "-f" => "--file",
         "-o" => "--out",
         "-F" => "--format",
@@ -205,6 +208,9 @@ fn print_usage() {
     println!("  DAPPSQL_DATA             Default data directory (--data)");
     println!("  DAPPSQL_HOST             Default bind host (--host, default 127.0.0.1)");
     println!("  DAPPSQL_PORT             Default bind port (--port, default 5432)");
+    println!("  DAPPSQL_USER             Default CLI username (-U/--user, default root)");
+    println!("  DAPPSQL_PASSWORD         Password for CLI user (--password)");
+    println!("  DAPPSQL_ROOT_PASSWORD    Bootstrap password for 'root' on init/serve");
     println!("  DAPPSQL_BUFFER_POOL_MB   Buffer pool size in MiB (default 128)");
     println!("  DAPPSQL_WORK_MEM_MB      Sort work memory in MiB (default 64)");
     println!("  DAPPSQL_WORKERS          Parallel scan workers (0 = auto)");
@@ -215,24 +221,32 @@ fn print_subcommand_help(cmd: Option<&str>) {
     match cmd {
         None => print_usage(),
         Some("init") => {
-            println!("USAGE: dappsql init --data <dir> [--force]");
+            println!("USAGE: dappsql init --data <dir> [--root-password <pw>] [--force]");
             println!();
             println!(
                 "Initialize a persistent database directory with catalog, page store, and WAL."
             );
-            println!("  -d, --data <dir>   Target database directory (or DAPPSQL_DATA)");
-            println!("      --force        Overwrite an existing initialized database directory");
+            println!("  -d, --data <dir>           Target database directory (or DAPPSQL_DATA)");
+            println!(
+                "      --root-password <pw>   Set initial password for 'root' (or DAPPSQL_ROOT_PASSWORD)"
+            );
+            println!(
+                "      --force                Overwrite an existing initialized database directory"
+            );
         }
         Some("serve") => {
             println!("USAGE: dappsql serve [options]");
             println!();
-            println!("Start a PostgreSQL wire protocol v3 TCP server. Handles SIGINT/SIGTERM");
-            println!("by draining active connections and running a clean CHECKPOINT.");
+            println!("Start a PostgreSQL wire protocol v3 TCP server with SCRAM-SHA-256 auth.");
+            println!("Handles SIGINT/SIGTERM by draining active connections and checkpointing.");
             println!();
             println!("  -H, --host <addr>           Bind address (default 127.0.0.1)");
             println!("  -p, --port <port>           TCP port (default 5432)");
             println!(
                 "  -d, --data <dir>            Persistent data directory (in-memory if omitted)"
+            );
+            println!(
+                "      --root-password <pw>    Bootstrap 'root' password if still empty (or DAPPSQL_ROOT_PASSWORD)"
             );
             println!("      --max-connections <n>   Max concurrent client threads (default 256)");
             println!("      --buffer-pool-mb <mb>   Buffer pool size in MiB (default 128)");
@@ -252,6 +266,8 @@ fn print_subcommand_help(cmd: Option<&str>) {
             println!(
                 "  -d, --data <dir>           Persistent data directory (in-memory if omitted)"
             );
+            println!("  -U, --user <name>          Database username (default root)");
+            println!("      --password <pw>        Password for user (or DAPPSQL_PASSWORD)");
             println!("  -F, --format <fmt>         Output format: table|csv|json (default table)");
             println!("      --buffer-pool-mb <mb>  Buffer pool size in MiB (default 128)");
             println!("      --work-mem-mb <mb>     Sort work memory in MiB (default 64)");
@@ -261,6 +277,7 @@ fn print_subcommand_help(cmd: Option<&str>) {
             println!("REPL META-COMMANDS:");
             println!("  \\dt                  List user tables");
             println!("  \\di                  List indexes");
+            println!("  \\du                  List database users and roles");
             println!("  \\d <table>           Describe table columns");
             println!("  \\i <file.sql>        Execute SQL statements from file");
             println!("  \\format [fmt]        Show or set output format (table|csv|json)");
@@ -279,6 +296,8 @@ fn print_subcommand_help(cmd: Option<&str>) {
             println!(
                 "  -d, --data <dir>           Persistent data directory (in-memory if omitted)"
             );
+            println!("  -U, --user <name>          Database username (default root)");
+            println!("      --password <pw>        Password for user (or DAPPSQL_PASSWORD)");
             println!("  -F, --format <fmt>         Output format: table|csv|json (default table)");
             println!("  -q, --quiet                Suppress timing output on stderr");
             println!("      --buffer-pool-mb <mb>  Buffer pool size in MiB (default 128)");
@@ -453,12 +472,30 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+fn open_authenticated_session(db: &Database, parsed: &ParsedArgs) -> dappsql::Session {
+    let user = parsed
+        .get_or_env("--user", "DAPPSQL_USER")
+        .unwrap_or_else(|| DEFAULT_ROOT_USER.to_string());
+    let password = parsed
+        .get_or_env("--password", "DAPPSQL_PASSWORD")
+        .unwrap_or_default();
+    db.authenticate_password(&user, &password)
+        .unwrap_or_else(|e| {
+            eprintln!("error: {}", e);
+            if password.is_empty() {
+                eprintln!("hint: pass --password <pw> or set DAPPSQL_PASSWORD");
+            }
+            std::process::exit(1);
+        })
+}
+
 fn run_init(args: &[String]) {
     let parsed = ParsedArgs::parse(
         args,
         &["--help", "--force", "--no-fsync"],
         &[
             "--data",
+            "--root-password",
             "--page-size",
             "--buffer-pool-mb",
             "--work-mem-mb",
@@ -516,12 +553,28 @@ fn run_init(args: &[String]) {
         eprintln!("error: failed to initialize '{}': {}", path.display(), e);
         std::process::exit(1);
     });
+
+    let mut root_pw_set = false;
+    if let Some(root_pw) = parsed.get_or_env("--root-password", "DAPPSQL_ROOT_PASSWORD") {
+        root_pw_set = db.set_root_password_if_empty(&root_pw).unwrap_or_else(|e| {
+            eprintln!("error: failed to configure root password: {}", e);
+            std::process::exit(1);
+        });
+    }
+
     db.checkpoint().unwrap_or_else(|e| {
         eprintln!("error: initial checkpoint failed: {}", e);
         std::process::exit(1);
     });
 
     println!("Initialized DappsQL database at {}", path.display());
+    if root_pw_set {
+        println!("Default superadmin 'root' password configured (SCRAM-SHA-256).");
+    } else {
+        println!(
+            "Default user: 'root' (SUPERADMIN, empty password; localhost-only over TCP). Set a password with: ALTER USER root WITH PASSWORD '...';"
+        );
+    }
 }
 
 fn run_repl(args: &[String]) {
@@ -530,6 +583,8 @@ fn run_repl(args: &[String]) {
         &["--help", "--no-fsync"],
         &[
             "--data",
+            "--user",
+            "--password",
             "--format",
             "--buffer-pool-mb",
             "--work-mem-mb",
@@ -555,7 +610,7 @@ fn run_repl(args: &[String]) {
     };
 
     let (db, data_dir) = open_db_from_parsed(&parsed);
-    let mut session = db.new_session();
+    let mut session = open_authenticated_session(&db, &parsed);
     let mut show_timing = true;
     let interactive = io::stdin().is_terminal();
 
@@ -564,7 +619,17 @@ fn run_repl(args: &[String]) {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| ":memory:".to_string());
-        println!("dappsql {} ({})", VERSION, loc);
+        let role_name = session
+            .current_role()
+            .map(|r| r.as_str())
+            .unwrap_or("UNKNOWN");
+        println!(
+            "dappsql {} ({}, user={} [{}])",
+            VERSION,
+            loc,
+            session.current_user(),
+            role_name
+        );
         println!("Type SQL ending with ';', or \\? for commands, \\q to quit.");
     }
 
@@ -606,6 +671,7 @@ fn run_repl(args: &[String]) {
                 "\\?" | "\\help" => {
                     println!("  \\dt                  List user tables");
                     println!("  \\di                  List indexes");
+                    println!("  \\du                  List database users and roles");
                     println!("  \\d <table>           Describe table columns");
                     println!("  \\i <file.sql>        Execute SQL script file");
                     println!("  \\format [fmt]        Show or switch format (table|csv|json)");
@@ -625,14 +691,18 @@ fn run_repl(args: &[String]) {
                     Ok(res) => print_result(&res, fmt),
                     Err(e) => eprintln!("ERROR: {}", e),
                 },
+                "\\du" => match session.execute_one("SHOW USERS;") {
+                    Ok(res) => print_result(&res, fmt),
+                    Err(e) => eprintln!("ERROR: {}", e),
+                },
                 "\\timing" => {
                     show_timing = !show_timing;
                     println!("Timing is {}.", if show_timing { "on" } else { "off" });
                 }
                 "\\checkpoint" => {
                     let t0 = Instant::now();
-                    match db.checkpoint() {
-                        Ok(()) => {
+                    match session.execute_one("CHECKPOINT;") {
+                        Ok(_) => {
                             println!("CHECKPOINT ({:.2} ms)", t0.elapsed().as_secs_f64() * 1000.0)
                         }
                         Err(e) => eprintln!("ERROR: {}", e),
@@ -644,8 +714,17 @@ fn run_repl(args: &[String]) {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| ":memory:".to_string());
+                    let role_name = session
+                        .current_role()
+                        .map(|r| r.as_str())
+                        .unwrap_or("UNKNOWN");
                     println!("version:         {}", VERSION);
                     println!("storage:         {}", loc);
+                    println!(
+                        "user:            {} ({})",
+                        session.current_user(),
+                        role_name
+                    );
                     println!(
                         "transaction:     {}",
                         if session.in_transaction() {
@@ -803,6 +882,7 @@ fn run_serve(args: &[String]) {
             "--host",
             "--port",
             "--data",
+            "--root-password",
             "--max-connections",
             "--buffer-pool-mb",
             "--work-mem-mb",
@@ -829,6 +909,12 @@ fn run_serve(args: &[String]) {
     let addr = format!("{}:{}", host, port);
 
     let (db, data_dir) = open_db_from_parsed(&parsed);
+    if let Some(root_pw) = parsed.get_or_env("--root-password", "DAPPSQL_ROOT_PASSWORD")
+        && let Err(e) = db.set_root_password_if_empty(&root_pw)
+    {
+        eprintln!("error: failed to configure root password: {}", e);
+        std::process::exit(1);
+    }
     let max_conns = db.config().max_connections;
 
     let _pid_guard = if let Some(pid_path) = parsed.get("--pid-file") {
@@ -876,11 +962,22 @@ fn run_serve(args: &[String]) {
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| ":memory:".to_string());
+    let root_has_pw = db
+        .lookup_user(DEFAULT_ROOT_USER)
+        .ok()
+        .flatten()
+        .is_some_and(|u| u.password.has_password());
+    let auth_summary = if root_has_pw {
+        "scram-sha-256"
+    } else {
+        "scram-sha-256 (root: empty password, localhost-only)"
+    };
     println!(
-        "dappsql {} listening on {} (data={}, buffer_pool={}, work_mem={}, workers={}, max_conns={}, fsync={}, crc32c={})",
+        "dappsql {} listening on {} (data={}, auth={}, buffer_pool={}, work_mem={}, workers={}, max_conns={}, fsync={}, crc32c={})",
         VERSION,
         server.local_addr(),
         loc,
+        auth_summary,
         human_bytes(cfg.buffer_pool_size as u64),
         human_bytes(cfg.work_mem as u64),
         cfg.effective_workers(),
@@ -888,6 +985,11 @@ fn run_serve(args: &[String]) {
         cfg.wal_sync_on_commit,
         crc32c_backend_name()
     );
+    if !root_has_pw && !is_loopback_peer(server.local_addr().ip()) {
+        eprintln!(
+            "notice: 'root' has an empty password; remote non-loopback logins as 'root' are rejected until you run: ALTER USER root WITH PASSWORD '...';"
+        );
+    }
 
     if let Err(e) = server.serve() {
         stop_watcher.store(true, Ordering::Release);
@@ -928,6 +1030,8 @@ fn run_exec(args: &[String]) {
         &["--help", "--quiet", "--no-fsync"],
         &[
             "--data",
+            "--user",
+            "--password",
             "--file",
             "--format",
             "--buffer-pool-mb",
@@ -984,8 +1088,9 @@ fn run_exec(args: &[String]) {
     };
 
     let (db, _data_dir) = open_db_from_parsed(&parsed);
+    let mut session = open_authenticated_session(&db, &parsed);
     let start = Instant::now();
-    match db.execute(&sql) {
+    match session.execute(&sql) {
         Ok(results) => {
             for res in results {
                 print_result(&res, fmt);

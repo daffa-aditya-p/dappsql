@@ -1,4 +1,5 @@
 use crate::{
+    auth::RoleLevel,
     dql_err,
     error::{DqlResult, ErrorCode},
     mvcc::IsolationLevel,
@@ -55,9 +56,7 @@ impl Parser {
         match self.current().kind.clone() {
             TokenKind::Keyword(Keyword::Create) => self.parse_create(),
             TokenKind::Keyword(Keyword::Drop) => self.parse_drop(),
-            TokenKind::Keyword(Keyword::Alter) => {
-                self.parse_alter_table().map(Statement::AlterTable)
-            }
+            TokenKind::Keyword(Keyword::Alter) => self.parse_alter(),
             TokenKind::Keyword(Keyword::Truncate) => {
                 self.parse_truncate().map(Statement::TruncateTable)
             }
@@ -110,6 +109,8 @@ impl Parser {
                 self.advance();
                 if self.eat_keyword(Keyword::Tables) {
                     Ok(Statement::ShowTables)
+                } else if self.eat_ident_ci("USERS") || self.eat_ident_ci("ROLES") {
+                    Ok(Statement::ShowUsers)
                 } else {
                     let mut parts = Vec::new();
                     while !self.is_eof() && !self.matches(TokenMatcher::Semicolon) {
@@ -151,6 +152,8 @@ impl Parser {
                 let name = self.parse_object_name()?;
                 Ok(Statement::DescribeTable(name))
             }
+            TokenKind::Identifier(ref s) if s.eq_ignore_ascii_case("GRANT") => self.parse_grant(),
+            TokenKind::Identifier(ref s) if s.eq_ignore_ascii_case("REVOKE") => self.parse_revoke(),
             _ => Err(self.error("unexpected start of statement")),
         }
     }
@@ -367,7 +370,16 @@ impl Parser {
                     is_unique: unique,
                 }))
             }
-            _ => Err(self.error("expected TABLE or INDEX after CREATE")),
+            TokenKind::Identifier(ref s)
+                if s.eq_ignore_ascii_case("USER") || s.eq_ignore_ascii_case("ROLE") =>
+            {
+                if unique {
+                    return Err(self.error("UNIQUE cannot be applied to CREATE USER"));
+                }
+                self.advance();
+                self.parse_create_user()
+            }
+            _ => Err(self.error("expected TABLE, INDEX, USER, or ROLE after CREATE")),
         }
     }
 
@@ -405,13 +417,175 @@ impl Parser {
                     name: self.expect_identifier()?,
                 }))
             }
-            _ => Err(self.error("expected TABLE or INDEX after DROP")),
+            TokenKind::Identifier(ref s)
+                if s.eq_ignore_ascii_case("USER") || s.eq_ignore_ascii_case("ROLE") =>
+            {
+                self.advance();
+                let if_exists = if self.eat_keyword(Keyword::If) {
+                    self.expect_keyword(Keyword::Exists)?;
+                    true
+                } else {
+                    false
+                };
+                let username = self.parse_username()?;
+                Ok(Statement::DropUser(DropUserStmt {
+                    if_exists,
+                    username,
+                }))
+            }
+            _ => Err(self.error("expected TABLE, INDEX, USER, or ROLE after DROP")),
         }
     }
 
-    fn parse_alter_table(&mut self) -> DqlResult<AlterTableStmt> {
+    fn parse_alter(&mut self) -> DqlResult<Statement> {
         self.expect_keyword(Keyword::Alter)?;
         let location = self.previous().location;
+        if self.eat_ident_ci("USER") || self.eat_ident_ci("ROLE") {
+            return self.parse_alter_user();
+        }
+        self.parse_alter_table_tail(location)
+            .map(Statement::AlterTable)
+    }
+
+    fn parse_create_user(&mut self) -> DqlResult<Statement> {
+        let if_not_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let username = self.parse_username()?;
+        let mut password: Option<String> = None;
+        let mut role = RoleLevel::ReadWrite;
+        loop {
+            let _ = self.eat_keyword(Keyword::With);
+            if self.eat_ident_ci("IDENTIFIED") {
+                self.expect_keyword(Keyword::By)?;
+                password = Some(self.expect_string_literal()?);
+            } else if self.eat_ident_ci("PASSWORD") {
+                password = Some(self.expect_string_literal()?);
+            } else if self.eat_ident_ci("ROLE") {
+                role = self.parse_role_level()?;
+            } else if let Some(r) = self.try_eat_role_level() {
+                role = r;
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::CreateUser(CreateUserStmt {
+            if_not_exists,
+            username,
+            password,
+            role,
+        }))
+    }
+
+    fn parse_alter_user(&mut self) -> DqlResult<Statement> {
+        let username = self.parse_username()?;
+        let mut password: Option<String> = None;
+        let mut role: Option<RoleLevel> = None;
+        let mut locked: Option<bool> = None;
+        let mut saw_option = false;
+        loop {
+            let _ = self.eat_keyword(Keyword::With);
+            if self.eat_ident_ci("IDENTIFIED") {
+                self.expect_keyword(Keyword::By)?;
+                password = Some(self.expect_string_literal()?);
+                saw_option = true;
+            } else if self.eat_ident_ci("PASSWORD") {
+                password = Some(self.expect_string_literal()?);
+                saw_option = true;
+            } else if self.eat_ident_ci("ROLE") {
+                role = Some(self.parse_role_level()?);
+                saw_option = true;
+            } else if self.eat_ident_ci("LOCK") || self.eat_ident_ci("NOLOGIN") {
+                locked = Some(true);
+                saw_option = true;
+            } else if self.eat_ident_ci("UNLOCK") || self.eat_ident_ci("LOGIN") {
+                locked = Some(false);
+                saw_option = true;
+            } else if let Some(r) = self.try_eat_role_level() {
+                role = Some(r);
+                saw_option = true;
+            } else {
+                break;
+            }
+        }
+        if !saw_option {
+            return Err(
+                self.error("expected PASSWORD, IDENTIFIED BY, ROLE, LOCK, or UNLOCK in ALTER USER")
+            );
+        }
+        Ok(Statement::AlterUser(AlterUserStmt {
+            username,
+            password,
+            role,
+            locked,
+        }))
+    }
+
+    fn parse_grant(&mut self) -> DqlResult<Statement> {
+        self.advance(); // consume GRANT
+        let role = self.parse_role_level()?;
+        self.expect_keyword(Keyword::To)?;
+        let username = self.parse_username()?;
+        Ok(Statement::GrantRole { role, username })
+    }
+
+    fn parse_revoke(&mut self) -> DqlResult<Statement> {
+        self.advance(); // consume REVOKE
+        let role = self.parse_role_level()?;
+        self.expect_keyword(Keyword::From)?;
+        let username = self.parse_username()?;
+        Ok(Statement::RevokeRole { role, username })
+    }
+
+    fn parse_username(&mut self) -> DqlResult<String> {
+        let name = match self.current().kind.clone() {
+            TokenKind::Identifier(s) => {
+                self.advance();
+                s
+            }
+            TokenKind::String(s) => {
+                self.advance();
+                s
+            }
+            _ => return Err(self.error("expected username")),
+        };
+        if name.trim().is_empty() {
+            return Err(self.error("username cannot be empty"));
+        }
+        Ok(name.to_ascii_lowercase())
+    }
+
+    fn expect_string_literal(&mut self) -> DqlResult<String> {
+        match self.current().kind.clone() {
+            TokenKind::String(s) => {
+                self.advance();
+                Ok(s)
+            }
+            _ => Err(self.error("expected quoted string literal")),
+        }
+    }
+
+    fn try_eat_role_level(&mut self) -> Option<RoleLevel> {
+        if let TokenKind::Identifier(s) = &self.current().kind
+            && let Some(role) = RoleLevel::parse(s)
+        {
+            self.advance();
+            return Some(role);
+        }
+        None
+    }
+
+    fn parse_role_level(&mut self) -> DqlResult<RoleLevel> {
+        self.try_eat_role_level().ok_or_else(|| {
+            self.error("expected role level (SUPERADMIN, ADMIN, READWRITE, or READONLY)")
+        })
+    }
+
+    fn parse_alter_table_tail(&mut self, location: SourceLocation) -> DqlResult<AlterTableStmt> {
         self.expect_keyword(Keyword::Table)?;
         let name = self.parse_object_name()?;
         let action = if self.eat_keyword(Keyword::Add) {
@@ -1573,6 +1747,15 @@ impl Parser {
         let first = self.expect_identifier()?;
         if self.matches(TokenMatcher::LParen) {
             return self.parse_func_call_args(first, location);
+        }
+        if !self.matches(TokenMatcher::Dot) && first.eq_ignore_ascii_case("CURRENT_USER") {
+            return Ok(Expr::FuncCall(FuncCallExpr {
+                node_type: AstNodeType::FuncCall,
+                location,
+                name: "CURRENT_USER".to_string(),
+                distinct: false,
+                args: Vec::new(),
+            }));
         }
         let mut parts = vec![first];
         while self.eat(TokenMatcher::Dot) {

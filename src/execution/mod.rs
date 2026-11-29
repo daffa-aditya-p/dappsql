@@ -670,6 +670,10 @@ pub trait TableDataSource {
             name
         ))
     }
+
+    fn current_user(&self) -> &str {
+        crate::auth::DEFAULT_ROOT_USER
+    }
 }
 
 /// Execute a `PhysicalPlan` using the Vectorized Batch Engine with default `work_mem`.
@@ -3079,6 +3083,9 @@ pub fn eval_scalar_expr(
             let mut vals = Vec::with_capacity(args.len());
             for arg in args {
                 vals.push(eval_scalar_expr(arg, batch, row, source, batch_size)?);
+            }
+            if name == "CURRENT_USER" {
+                return Ok(ScalarValue::Text(source.current_user().to_string()));
             }
             if name == "NEXTVAL" {
                 let seq_name = vals

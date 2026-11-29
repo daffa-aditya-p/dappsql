@@ -530,7 +530,7 @@ def main() -> None:
         results.append(
             run_sql_bench(
                 "DappsQL 0.3 (TCP)",
-                lambda: psycopg2.connect(host="127.0.0.1", port=dappsql_port, user="dappsql", dbname="dappsql"),
+                lambda: psycopg2.connect(host="127.0.0.1", port=dappsql_port, user="root", dbname="dappsql"),
                 args.users,
                 args.orders,
                 is_dappsql=True,
