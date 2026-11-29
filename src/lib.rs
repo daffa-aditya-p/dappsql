@@ -1,13 +1,21 @@
 pub mod catalog;
+pub mod checksum;
 pub mod config;
+pub mod engine;
 pub mod error;
 pub mod execution;
 pub mod index;
+pub mod mvcc;
 pub mod planner;
+pub mod protocol;
 pub mod sql;
 pub mod storage;
 pub mod types;
 pub mod wal;
 
 pub use config::DatabaseConfig;
+pub use engine::{Database, QueryResult, Session};
 pub use error::{DqlError, DqlResult, ErrorCode};
+pub use mvcc::IsolationLevel;
+pub use protocol::PgWireServer;
+pub use types::{DataType, Row, ScalarValue};

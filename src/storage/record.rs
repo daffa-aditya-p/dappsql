@@ -5,7 +5,15 @@ use crate::{
     types::{DataType, Row, ScalarValue},
 };
 
-const MVCC_HEADER_SIZE: usize = 16;
+pub const MVCC_HEADER_SIZE: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TupleHeader {
+    pub xmin: u64,
+    pub xmax: u64,
+    pub cmin: u32,
+    pub cmax: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct RecordSchema {
@@ -16,7 +24,31 @@ pub struct RecordSchema {
 pub struct RecordVersion {
     pub xmin: u64,
     pub xmax: u64,
+    pub cmin: u32,
+    pub cmax: u32,
     pub values: Row,
+}
+
+impl RecordVersion {
+    pub fn new(xmin: u64, cmin: u32, values: Row) -> Self {
+        Self {
+            xmin,
+            xmax: 0,
+            cmin,
+            cmax: 0,
+            values,
+        }
+    }
+
+    #[inline]
+    pub fn header(&self) -> TupleHeader {
+        TupleHeader {
+            xmin: self.xmin,
+            xmax: self.xmax,
+            cmin: self.cmin,
+            cmax: self.cmax,
+        }
+    }
 }
 
 impl RecordSchema {
@@ -24,11 +56,43 @@ impl RecordSchema {
         Self { columns }
     }
 
+    #[inline]
     pub fn column_count(&self) -> usize {
         self.columns.len()
     }
 
+    /// O(1) zero-allocation MVCC header decode so invisible tuples are skipped before decoding any column payload.
+    #[inline]
+    pub fn decode_header(bytes: &[u8]) -> DqlResult<TupleHeader> {
+        if bytes.len() < MVCC_HEADER_SIZE {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "record_schema::decode_header",
+                "record shorter than MVCC header ({} < {})",
+                bytes.len(),
+                MVCC_HEADER_SIZE
+            ));
+        }
+        Ok(TupleHeader {
+            xmin: u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+            xmax: u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+            cmin: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            cmax: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+        })
+    }
+
     pub fn encode(&self, version: &RecordVersion) -> DqlResult<Vec<u8>> {
+        let mut buf = Vec::with_capacity(MVCC_HEADER_SIZE + self.columns.len() * 8 + 16);
+        self.encode_into(version, &mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn encode_into(&self, version: &RecordVersion, bytes: &mut Vec<u8>) -> DqlResult<()> {
         if version.values.len() != self.columns.len() {
             return Err(dql_err!(
                 ErrorCode::StorageError,
@@ -38,10 +102,12 @@ impl RecordSchema {
                 version.values.len()
             ));
         }
+        bytes.clear();
         let null_bitmap_len = self.columns.len().div_ceil(8);
-        let mut bytes = Vec::with_capacity(MVCC_HEADER_SIZE + null_bitmap_len + 64);
-        bytes.extend_from_slice(&version.xmin.to_be_bytes());
-        bytes.extend_from_slice(&version.xmax.to_be_bytes());
+        bytes.extend_from_slice(&version.xmin.to_le_bytes());
+        bytes.extend_from_slice(&version.xmax.to_le_bytes());
+        bytes.extend_from_slice(&version.cmin.to_le_bytes());
+        bytes.extend_from_slice(&version.cmax.to_le_bytes());
         let bitmap_pos = bytes.len();
         bytes.resize(bitmap_pos + null_bitmap_len, 0);
         for (idx, (column, value)) in self.columns.iter().zip(&version.values).enumerate() {
@@ -49,24 +115,24 @@ impl RecordSchema {
                 bytes[bitmap_pos + idx / 8] |= 1 << (idx % 8);
                 continue;
             }
-            encode_value(column, value, &mut bytes)?;
+            encode_value(column, value, bytes)?;
         }
-        Ok(bytes)
+        Ok(())
     }
 
     pub fn decode(&self, bytes: &[u8]) -> DqlResult<RecordVersion> {
-        if bytes.len() < MVCC_HEADER_SIZE {
+        let header = Self::decode_header(bytes)?;
+        let null_bitmap_len = self.columns.len().div_ceil(8);
+        let payload_start = MVCC_HEADER_SIZE + null_bitmap_len;
+        if bytes.len() < payload_start {
             return Err(dql_err!(
                 ErrorCode::StorageError,
                 "record_schema::decode",
-                "record too short"
+                "record truncated before NULL bitmap"
             ));
         }
-        let xmin = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
-        let xmax = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-        let null_bitmap_len = self.columns.len().div_ceil(8);
-        let bitmap = &bytes[16..16 + null_bitmap_len];
-        let mut cursor = 16 + null_bitmap_len;
+        let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+        let mut cursor = payload_start;
         let mut values = Vec::with_capacity(self.columns.len());
         for (idx, column) in self.columns.iter().enumerate() {
             let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
@@ -78,10 +144,280 @@ impl RecordSchema {
                 values.push(value);
             }
         }
-        Ok(RecordVersion { xmin, xmax, values })
+        Ok(RecordVersion {
+            xmin: header.xmin,
+            xmax: header.xmax,
+            cmin: header.cmin,
+            cmax: header.cmax,
+            values,
+        })
     }
 
-    pub fn patch_xmax(&self, bytes: &mut [u8], xmax: u64) -> DqlResult<()> {
+    /// Selective column decode: skips unrequested columns without allocating Strings/Vecs for them.
+    pub fn decode_projected(
+        &self,
+        bytes: &[u8],
+        projection: &[usize],
+    ) -> DqlResult<Vec<ScalarValue>> {
+        let null_bitmap_len = self.columns.len().div_ceil(8);
+        let payload_start = MVCC_HEADER_SIZE + null_bitmap_len;
+        if bytes.len() < payload_start {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "record_schema::decode_projected",
+                "record truncated"
+            ));
+        }
+        let max_needed = projection.iter().copied().max().unwrap_or(0);
+        if !projection.is_empty() && max_needed >= self.columns.len() {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "record_schema::decode_projected",
+                "column index {} out of range",
+                max_needed
+            ));
+        }
+        let mut needed = vec![false; self.columns.len()];
+        for &idx in projection {
+            needed[idx] = true;
+        }
+        let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+        let mut cursor = payload_start;
+        let mut decoded_slots: Vec<Option<ScalarValue>> = vec![None; self.columns.len()];
+
+        for (idx, column) in self.columns.iter().enumerate() {
+            if !projection.is_empty() && idx > max_needed {
+                break;
+            }
+            let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
+            if is_null {
+                if needed[idx] {
+                    decoded_slots[idx] = Some(ScalarValue::Null);
+                }
+            } else if needed[idx] {
+                let (val, consumed) = decode_value(&column.data_type, &bytes[cursor..])?;
+                cursor += consumed;
+                decoded_slots[idx] = Some(val);
+            } else {
+                let skipped = skip_value(&column.data_type, &bytes[cursor..])?;
+                cursor += skipped;
+            }
+        }
+
+        let mut out = Vec::with_capacity(projection.len());
+        for &idx in projection {
+            out.push(decoded_slots[idx].clone().unwrap_or(ScalarValue::Null));
+        }
+        Ok(out)
+    }
+
+    /// Zero-allocation columnar decode directly from raw tuple bytes into `ColumnVector`s.
+    /// Avoids intermediate `RecordVersion` / `Vec<ScalarValue>` allocations on hot OLAP scans!
+    pub fn decode_into_columns(
+        &self,
+        bytes: &[u8],
+        cols: &mut [crate::execution::ColumnVector],
+    ) -> DqlResult<()> {
+        let null_bitmap_len = self.columns.len().div_ceil(8);
+        let payload_start = MVCC_HEADER_SIZE + null_bitmap_len;
+        if bytes.len() < payload_start {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "record_schema::decode_into_columns",
+                "record truncated before NULL bitmap"
+            ));
+        }
+        let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+        let mut cursor = payload_start;
+
+        for (idx, (column, col_vec)) in self.columns.iter().zip(cols.iter_mut()).enumerate() {
+            let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
+            if is_null {
+                col_vec.push_scalar(ScalarValue::Null);
+                continue;
+            }
+            cursor += decode_single_into_col(&column.data_type, &bytes[cursor..], col_vec)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation projected columnar decode directly from raw tuple bytes into `ColumnVector`s.
+    /// Unneeded columns are skipped in O(1) without allocating `String`/`Vec` payloads, and decoding
+    /// stops immediately once the highest projected column ordinal has been decoded!
+    pub fn decode_projected_into_columns(
+        &self,
+        bytes: &[u8],
+        projection: &[usize],
+        cols: &mut [crate::execution::ColumnVector],
+    ) -> DqlResult<()> {
+        Self::decode_projected_cols(&self.columns, bytes, projection, cols)
+    }
+
+    /// Zero-clone static variant taking `&[ColumnSchema]` directly (avoids cloning `TableSchema::columns`
+    /// on hot OLTP `IndexScan` point lookups!).
+    pub fn decode_projected_cols(
+        columns: &[ColumnSchema],
+        bytes: &[u8],
+        projection: &[usize],
+        cols: &mut [crate::execution::ColumnVector],
+    ) -> DqlResult<()> {
+        if projection.is_empty() {
+            return Ok(());
+        }
+        let null_bitmap_len = columns.len().div_ceil(8);
+        let payload_start = MVCC_HEADER_SIZE + null_bitmap_len;
+        if bytes.len() < payload_start {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "record_schema::decode_projected_cols",
+                "record truncated before NULL bitmap"
+            ));
+        }
+        // Fast path: full sequential projection `0..columns.len()`.
+        if projection.len() == columns.len() && projection.iter().enumerate().all(|(i, &p)| i == p)
+        {
+            let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+            let mut cursor = payload_start;
+            for (idx, (column, col_vec)) in columns.iter().zip(cols.iter_mut()).enumerate() {
+                let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
+                if is_null {
+                    col_vec.push_scalar(ScalarValue::Null);
+                    continue;
+                }
+                cursor += decode_single_into_col(&column.data_type, &bytes[cursor..], col_vec)?;
+            }
+            return Ok(());
+        }
+        // Fast path: strictly increasing column ordinals (guaranteed by projection pruning).
+        if projection.windows(2).all(|w| w[0] < w[1]) {
+            let max_needed = *projection.last().unwrap();
+            if max_needed >= columns.len() {
+                return Err(dql_err!(
+                    ErrorCode::StorageError,
+                    "record_schema::decode_projected_cols",
+                    "column index {} out of range",
+                    max_needed
+                ));
+            }
+            let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+            let mut cursor = payload_start;
+            let mut proj_pos = 0usize;
+
+            for (idx, column) in columns.iter().enumerate() {
+                if idx > max_needed {
+                    break;
+                }
+                let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
+                if projection[proj_pos] == idx {
+                    if is_null {
+                        cols[proj_pos].push_scalar(ScalarValue::Null);
+                    } else {
+                        cursor += decode_single_into_col(
+                            &column.data_type,
+                            &bytes[cursor..],
+                            &mut cols[proj_pos],
+                        )?;
+                    }
+                    proj_pos += 1;
+                } else if !is_null {
+                    cursor += skip_value(&column.data_type, &bytes[cursor..])?;
+                }
+            }
+            return Ok(());
+        }
+        // Fallback for unsorted or duplicated column projections.
+        let schema = RecordSchema::new(columns.to_vec());
+        let vals = schema.decode_projected(bytes, projection)?;
+        for (col_vec, val) in cols.iter_mut().zip(vals) {
+            col_vec.push_scalar(val);
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn decode_single_into_col(
+    data_type: &DataType,
+    slice: &[u8],
+    col_vec: &mut crate::execution::ColumnVector,
+) -> DqlResult<usize> {
+    use crate::execution::ColumnVector;
+    match (data_type, col_vec) {
+        (DataType::Int32, ColumnVector::Int32 { values, valid }) => {
+            check_len(slice, 4)?;
+            values.push(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]));
+            valid.push(true);
+            Ok(4)
+        }
+        (DataType::Int64, ColumnVector::Int64 { values, valid }) => {
+            check_len(slice, 8)?;
+            values.push(i64::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]));
+            valid.push(true);
+            Ok(8)
+        }
+        (DataType::Float64, ColumnVector::Float64 { values, valid }) => {
+            check_len(slice, 8)?;
+            values.push(f64::from_bits(u64::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ])));
+            valid.push(true);
+            Ok(8)
+        }
+        (DataType::Float32, ColumnVector::Float32 { values, valid }) => {
+            check_len(slice, 4)?;
+            values.push(f32::from_bits(u32::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3],
+            ])));
+            valid.push(true);
+            Ok(4)
+        }
+        (DataType::Bool, ColumnVector::Bool { values, valid }) => {
+            check_len(slice, 1)?;
+            values.push(slice[0] != 0);
+            valid.push(true);
+            Ok(1)
+        }
+        (DataType::Int16, ColumnVector::Int16 { values, valid }) => {
+            check_len(slice, 2)?;
+            values.push(i16::from_le_bytes([slice[0], slice[1]]));
+            valid.push(true);
+            Ok(2)
+        }
+        (DataType::Int8, ColumnVector::Int8 { values, valid }) => {
+            check_len(slice, 1)?;
+            values.push(slice[0] as i8);
+            valid.push(true);
+            Ok(1)
+        }
+        (DataType::Text, ColumnVector::Text { values, valid }) => {
+            check_len(slice, 4)?;
+            let len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+            check_len(slice, 4 + len)?;
+            let s = std::str::from_utf8(&slice[4..4 + len])
+                .map_err(|_| {
+                    dql_err!(
+                        ErrorCode::StorageError,
+                        "record_schema::decode_into_columns",
+                        "invalid utf-8"
+                    )
+                })?
+                .to_owned();
+            values.push(s);
+            valid.push(true);
+            Ok(4 + len)
+        }
+        (dt, target) => {
+            let (val, consumed) = decode_value(dt, slice)?;
+            target.push_scalar(val);
+            Ok(consumed)
+        }
+    }
+}
+
+impl RecordSchema {
+    pub fn patch_xmax(bytes: &mut [u8], xmax: u64, cmax: u32) -> DqlResult<()> {
         if bytes.len() < MVCC_HEADER_SIZE {
             return Err(dql_err!(
                 ErrorCode::StorageError,
@@ -89,7 +425,8 @@ impl RecordSchema {
                 "record too short"
             ));
         }
-        bytes[8..16].copy_from_slice(&xmax.to_be_bytes());
+        bytes[8..16].copy_from_slice(&xmax.to_le_bytes());
+        bytes[20..24].copy_from_slice(&cmax.to_le_bytes());
         Ok(())
     }
 }
@@ -97,26 +434,26 @@ impl RecordSchema {
 fn encode_value(column: &ColumnSchema, value: &ScalarValue, out: &mut Vec<u8>) -> DqlResult<()> {
     match (&column.data_type, value) {
         (DataType::Int8, ScalarValue::Int8(v)) => out.push(*v as u8),
-        (DataType::Int16, ScalarValue::Int16(v)) => out.extend_from_slice(&v.to_be_bytes()),
-        (DataType::Int32, ScalarValue::Int32(v)) => out.extend_from_slice(&v.to_be_bytes()),
-        (DataType::Int64, ScalarValue::Int64(v)) => out.extend_from_slice(&v.to_be_bytes()),
+        (DataType::Int16, ScalarValue::Int16(v)) => out.extend_from_slice(&v.to_le_bytes()),
+        (DataType::Int32, ScalarValue::Int32(v)) => out.extend_from_slice(&v.to_le_bytes()),
+        (DataType::Int64, ScalarValue::Int64(v)) => out.extend_from_slice(&v.to_le_bytes()),
         (DataType::Float32, ScalarValue::Float32(v)) => {
-            out.extend_from_slice(&v.to_bits().to_be_bytes())
+            out.extend_from_slice(&v.to_bits().to_le_bytes())
         }
         (DataType::Float64, ScalarValue::Float64(v)) => {
-            out.extend_from_slice(&v.to_bits().to_be_bytes())
+            out.extend_from_slice(&v.to_bits().to_le_bytes())
         }
         (DataType::Bool, ScalarValue::Bool(v)) => out.push(u8::from(*v)),
         (DataType::Text, ScalarValue::Text(v)) => {
-            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
             out.extend_from_slice(v.as_bytes());
         }
         (DataType::Bytes, ScalarValue::Bytes(v)) => {
-            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
             out.extend_from_slice(v);
         }
-        (DataType::Date, ScalarValue::Date(v)) => out.extend_from_slice(&v.to_be_bytes()),
-        (DataType::Timestamp, ScalarValue::Timestamp(v)) => out.extend_from_slice(&v.to_be_bytes()),
+        (DataType::Date, ScalarValue::Date(v)) => out.extend_from_slice(&v.to_le_bytes()),
+        (DataType::Timestamp, ScalarValue::Timestamp(v)) => out.extend_from_slice(&v.to_le_bytes()),
         (DataType::Uuid, ScalarValue::Uuid(v)) => out.extend_from_slice(v),
         (DataType::Vector(expected_dim), ScalarValue::Vector(values)) => {
             if values.len() != *expected_dim {
@@ -128,9 +465,9 @@ fn encode_value(column: &ColumnSchema, value: &ScalarValue, out: &mut Vec<u8>) -
                     values.len()
                 ));
             }
-            out.extend_from_slice(&(values.len() as u32).to_be_bytes());
+            out.extend_from_slice(&(values.len() as u32).to_le_bytes());
             for value in values {
-                out.extend_from_slice(&value.to_bits().to_be_bytes());
+                out.extend_from_slice(&value.to_bits().to_le_bytes());
             }
         }
         (_, ScalarValue::Null) => {}
@@ -138,74 +475,176 @@ fn encode_value(column: &ColumnSchema, value: &ScalarValue, out: &mut Vec<u8>) -
             return Err(dql_err!(
                 ErrorCode::TypeError,
                 "record_schema::encode",
-                "value does not match column type {}",
-                column.name
+                "value {:?} does not match column {} ({:?})",
+                value.data_type(),
+                column.name,
+                column.data_type
             ));
         }
     }
     Ok(())
 }
 
+#[inline]
+fn check_len(bytes: &[u8], need: usize) -> DqlResult<()> {
+    if bytes.len() < need {
+        return Err(dql_err!(
+            ErrorCode::StorageError,
+            "record_schema::decode",
+            "truncated record payload (need {} bytes, have {})",
+            need,
+            bytes.len()
+        ));
+    }
+    Ok(())
+}
+
+fn skip_value(data_type: &DataType, bytes: &[u8]) -> DqlResult<usize> {
+    match data_type {
+        DataType::Int8 | DataType::Bool => {
+            check_len(bytes, 1)?;
+            Ok(1)
+        }
+        DataType::Int16 => {
+            check_len(bytes, 2)?;
+            Ok(2)
+        }
+        DataType::Int32 | DataType::Float32 | DataType::Date => {
+            check_len(bytes, 4)?;
+            Ok(4)
+        }
+        DataType::Int64 | DataType::Float64 | DataType::Timestamp => {
+            check_len(bytes, 8)?;
+            Ok(8)
+        }
+        DataType::Uuid => {
+            check_len(bytes, 16)?;
+            Ok(16)
+        }
+        DataType::Text | DataType::Bytes => {
+            check_len(bytes, 4)?;
+            let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            check_len(bytes, 4 + len)?;
+            Ok(4 + len)
+        }
+        DataType::Vector(_) => {
+            check_len(bytes, 4)?;
+            let dim = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            let total = 4 + dim.saturating_mul(4);
+            check_len(bytes, total)?;
+            Ok(total)
+        }
+    }
+}
+
 fn decode_value(data_type: &DataType, bytes: &[u8]) -> DqlResult<(ScalarValue, usize)> {
     match data_type {
-        DataType::Int8 => Ok((ScalarValue::Int8(bytes[0] as i8), 1)),
-        DataType::Int16 => Ok((
-            ScalarValue::Int16(i16::from_be_bytes(bytes[0..2].try_into().unwrap())),
-            2,
-        )),
-        DataType::Int32 => Ok((
-            ScalarValue::Int32(i32::from_be_bytes(bytes[0..4].try_into().unwrap())),
-            4,
-        )),
-        DataType::Int64 => Ok((
-            ScalarValue::Int64(i64::from_be_bytes(bytes[0..8].try_into().unwrap())),
-            8,
-        )),
-        DataType::Float32 => Ok((
-            ScalarValue::Float32(f32::from_bits(u32::from_be_bytes(
-                bytes[0..4].try_into().unwrap(),
-            ))),
-            4,
-        )),
-        DataType::Float64 => Ok((
-            ScalarValue::Float64(f64::from_bits(u64::from_be_bytes(
-                bytes[0..8].try_into().unwrap(),
-            ))),
-            8,
-        )),
-        DataType::Bool => Ok((ScalarValue::Bool(bytes[0] != 0), 1)),
+        DataType::Int8 => {
+            check_len(bytes, 1)?;
+            Ok((ScalarValue::Int8(bytes[0] as i8), 1))
+        }
+        DataType::Int16 => {
+            check_len(bytes, 2)?;
+            Ok((
+                ScalarValue::Int16(i16::from_le_bytes([bytes[0], bytes[1]])),
+                2,
+            ))
+        }
+        DataType::Int32 => {
+            check_len(bytes, 4)?;
+            Ok((
+                ScalarValue::Int32(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                4,
+            ))
+        }
+        DataType::Int64 => {
+            check_len(bytes, 8)?;
+            Ok((
+                ScalarValue::Int64(i64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ])),
+                8,
+            ))
+        }
+        DataType::Float32 => {
+            check_len(bytes, 4)?;
+            Ok((
+                ScalarValue::Float32(f32::from_bits(u32::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3],
+                ]))),
+                4,
+            ))
+        }
+        DataType::Float64 => {
+            check_len(bytes, 8)?;
+            Ok((
+                ScalarValue::Float64(f64::from_bits(u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]))),
+                8,
+            ))
+        }
+        DataType::Bool => {
+            check_len(bytes, 1)?;
+            Ok((ScalarValue::Bool(bytes[0] != 0), 1))
+        }
         DataType::Text => {
-            let len = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
-            let text = String::from_utf8(bytes[4..4 + len].to_vec()).map_err(|_| {
-                dql_err!(
-                    ErrorCode::StorageError,
-                    "record_schema::decode",
-                    "invalid utf-8 text"
-                )
-            })?;
+            check_len(bytes, 4)?;
+            let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            check_len(bytes, 4 + len)?;
+            let text = std::str::from_utf8(&bytes[4..4 + len])
+                .map_err(|_| {
+                    dql_err!(
+                        ErrorCode::StorageError,
+                        "record_schema::decode",
+                        "invalid utf-8 text"
+                    )
+                })?
+                .to_owned();
             Ok((ScalarValue::Text(text), 4 + len))
         }
         DataType::Bytes => {
-            let len = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+            check_len(bytes, 4)?;
+            let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            check_len(bytes, 4 + len)?;
             Ok((ScalarValue::Bytes(bytes[4..4 + len].to_vec()), 4 + len))
         }
-        DataType::Date => Ok((
-            ScalarValue::Date(i32::from_be_bytes(bytes[0..4].try_into().unwrap())),
-            4,
-        )),
-        DataType::Timestamp => Ok((
-            ScalarValue::Timestamp(i64::from_be_bytes(bytes[0..8].try_into().unwrap())),
-            8,
-        )),
-        DataType::Uuid => Ok((ScalarValue::Uuid(bytes[0..16].try_into().unwrap()), 16)),
+        DataType::Date => {
+            check_len(bytes, 4)?;
+            Ok((
+                ScalarValue::Date(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                4,
+            ))
+        }
+        DataType::Timestamp => {
+            check_len(bytes, 8)?;
+            Ok((
+                ScalarValue::Timestamp(i64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ])),
+                8,
+            ))
+        }
+        DataType::Uuid => {
+            check_len(bytes, 16)?;
+            let mut u = [0u8; 16];
+            u.copy_from_slice(&bytes[0..16]);
+            Ok((ScalarValue::Uuid(u), 16))
+        }
         DataType::Vector(_) => {
-            let dim = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+            check_len(bytes, 4)?;
+            let dim = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            let total = 4 + dim.saturating_mul(4);
+            check_len(bytes, total)?;
             let mut values = Vec::with_capacity(dim);
             let mut offset = 4;
             for _ in 0..dim {
-                values.push(f32::from_bits(u32::from_be_bytes(
-                    bytes[offset..offset + 4].try_into().unwrap(),
-                )));
+                values.push(f32::from_bits(u32::from_le_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ])));
                 offset += 4;
             }
             Ok((ScalarValue::Vector(values), offset))
@@ -217,9 +656,8 @@ fn decode_value(data_type: &DataType, bytes: &[u8]) -> DqlResult<(ScalarValue, u
 mod tests {
     use super::*;
 
-    #[test]
-    fn encodes_and_decodes_record_with_nulls_and_vector() {
-        let schema = RecordSchema::new(vec![
+    fn test_schema() -> RecordSchema {
+        RecordSchema::new(vec![
             ColumnSchema {
                 column_id: 1,
                 name: "id".to_string(),
@@ -229,6 +667,7 @@ mod tests {
                 ordinal_pos: 1,
                 is_primary_key: true,
                 is_unique: true,
+                check_expr: None,
             },
             ColumnSchema {
                 column_id: 2,
@@ -239,6 +678,7 @@ mod tests {
                 ordinal_pos: 2,
                 is_primary_key: false,
                 is_unique: false,
+                check_expr: None,
             },
             ColumnSchema {
                 column_id: 3,
@@ -249,19 +689,37 @@ mod tests {
                 ordinal_pos: 3,
                 is_primary_key: false,
                 is_unique: false,
+                check_expr: None,
             },
-        ]);
+        ])
+    }
+
+    #[test]
+    fn encodes_decodes_projects_and_rejects_truncated() {
+        let schema = test_schema();
         let version = RecordVersion {
             xmin: 10,
             xmax: 0,
+            cmin: 1,
+            cmax: 0,
             values: vec![
                 ScalarValue::Int32(7),
-                ScalarValue::Null,
+                ScalarValue::Text("hello 🚀".to_string()),
                 ScalarValue::Vector(vec![0.5, 1.5]),
             ],
         };
         let encoded = schema.encode(&version).unwrap();
         let decoded = schema.decode(&encoded).unwrap();
         assert_eq!(decoded, version);
+
+        // Selective projection skips the text allocation.
+        let projected = schema.decode_projected(&encoded, &[2, 0]).unwrap();
+        assert_eq!(
+            projected,
+            vec![ScalarValue::Vector(vec![0.5, 1.5]), ScalarValue::Int32(7)]
+        );
+
+        // Truncated record returns Err instead of panicking.
+        assert!(schema.decode(&encoded[..encoded.len() - 3]).is_err());
     }
 }

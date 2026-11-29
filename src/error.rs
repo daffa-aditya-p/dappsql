@@ -2,7 +2,7 @@ use std::fmt::{Display, Formatter};
 
 pub type DqlResult<T> = Result<T, DqlError>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     LexError,
     ParseError,
@@ -12,14 +12,45 @@ pub enum ErrorCode {
     StorageError,
     WalError,
     TransactionError,
+    SerializationConflict,
     PlannerError,
     ExecutionError,
+    DivisionByZero,
+    NumericOverflow,
     InvalidConfig,
     DuplicateObject,
     NotFound,
     ConstraintViolation,
+    ProtocolError,
+    IoError,
     Unsupported,
     Internal,
+}
+
+impl ErrorCode {
+    /// Standard SQLSTATE 5-character code for PostgreSQL wire protocol compatibility.
+    pub fn sqlstate(self) -> &'static str {
+        match self {
+            Self::LexError | Self::ParseError => "42601",
+            Self::CatalogError | Self::SchemaError => "42P01",
+            Self::TypeError => "42804",
+            Self::StorageError | Self::IoError => "58030",
+            Self::WalError => "58000",
+            Self::TransactionError => "25P02",
+            Self::SerializationConflict => "40001",
+            Self::PlannerError => "42000",
+            Self::ExecutionError => "XX000",
+            Self::DivisionByZero => "22012",
+            Self::NumericOverflow => "22003",
+            Self::InvalidConfig => "22023",
+            Self::DuplicateObject => "42P07",
+            Self::NotFound => "42703",
+            Self::ConstraintViolation => "23505",
+            Self::ProtocolError => "08P01",
+            Self::Unsupported => "0A000",
+            Self::Internal => "XX000",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,16 +67,6 @@ impl DqlError {
     /// Purpose: create a structured engine error that preserves the originating
     /// operation and source location, because low-level failures often bubble up
     /// through several layers before reaching the caller.
-    /// Parameters:
-    /// - `error_code`: stable error classification.
-    /// - `operation`: logical operation that failed.
-    /// - `message`: human-readable failure context.
-    /// - `source_file`: file where the error originated.
-    /// - `source_line`: line where the error originated.
-    /// Returns: a new `DqlError` without an inner cause.
-    /// Errors: none.
-    /// Complexity: O(message.len()) time and space.
-    /// Thread safety: safe; allocates an owned error value.
     pub fn new(
         error_code: ErrorCode,
         operation: &'static str,
@@ -65,16 +86,13 @@ impl DqlError {
 
     /// Purpose: chain a lower-level cause onto an existing error so callers can
     /// inspect the original fault instead of reverse-engineering it from a top-level message.
-    /// Parameters:
-    /// - `self`: outer error.
-    /// - `cause`: lower-level cause.
-    /// Returns: the same error with `cause` populated.
-    /// Errors: none.
-    /// Complexity: O(1) time and space.
-    /// Thread safety: safe; consumes and returns owned values.
     pub fn with_cause(mut self, cause: DqlError) -> Self {
         self.cause = Some(Box::new(cause));
         self
+    }
+
+    pub fn sqlstate(&self) -> &'static str {
+        self.error_code.sqlstate()
     }
 }
 
@@ -82,8 +100,13 @@ impl Display for DqlError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{:?}: {} [{} at {}:{}]",
-            self.error_code, self.message, self.operation, self.source_file, self.source_line
+            "{:?} [{}]: {} ({} at {}:{})",
+            self.error_code,
+            self.sqlstate(),
+            self.message,
+            self.operation,
+            self.source_file,
+            self.source_line
         )?;
         if let Some(cause) = &self.cause {
             write!(f, "; caused by: {}", cause)?;

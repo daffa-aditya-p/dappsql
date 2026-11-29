@@ -1,0 +1,9 @@
+/target/
+*.wal
+*.db
+*.idx
+*.idx.tmp
+*.bin.tmp
+*.tmp
+__pycache__/
+*.pyc

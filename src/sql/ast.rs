@@ -1,4 +1,7 @@
-use crate::types::{DataType, ScalarValue};
+use crate::{
+    mvcc::IsolationLevel,
+    types::{DataType, ScalarValue},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceLocation {
@@ -11,6 +14,7 @@ pub enum AstNodeType {
     CreateTableStmt,
     DropTableStmt,
     AlterTableStmt,
+    TruncateTableStmt,
     CreateIndexStmt,
     DropIndexStmt,
     InsertStmt,
@@ -31,13 +35,25 @@ pub enum AstNodeType {
     Literal,
     FuncCall,
     SubqueryExpr,
+    ExistsExpr,
     CastExpr,
     BetweenExpr,
     InListExpr,
+    CaseExpr,
+    Wildcard,
+    Parameter,
     BeginStmt,
     CommitStmt,
     RollbackStmt,
     SavepointStmt,
+    ReleaseSavepointStmt,
+    ExplainStmt,
+    AnalyzeStmt,
+    VacuumStmt,
+    CheckpointStmt,
+    ShowTablesStmt,
+    DescribeTableStmt,
+    WindowExpr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,16 +61,27 @@ pub enum Statement {
     CreateTable(CreateTableStmt),
     DropTable(DropTableStmt),
     AlterTable(AlterTableStmt),
+    TruncateTable(TruncateTableStmt),
     CreateIndex(CreateIndexStmt),
     DropIndex(DropIndexStmt),
     Insert(InsertStmt),
     Update(UpdateStmt),
     Delete(DeleteStmt),
-    Select(SelectStmt),
+    Select(Box<SelectStmt>),
     Begin(BeginStmt),
     Commit(CommitStmt),
     Rollback(RollbackStmt),
     Savepoint(SavepointStmt),
+    ReleaseSavepoint(ReleaseSavepointStmt),
+    Explain(ExplainStmt),
+    Analyze(AnalyzeStmt),
+    Vacuum(VacuumStmt),
+    Checkpoint,
+    ShowTables,
+    DescribeTable(ObjectName),
+    SetSession { name: String, value: String },
+    ShowParam(String),
+    DiscardAll,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,18 +120,41 @@ pub struct ColumnDef {
     pub default_value: Option<Expr>,
     pub is_primary_key: bool,
     pub is_unique: bool,
+    pub check_expr: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableConstraint {
+    PrimaryKey(Vec<String>),
+    Unique(Vec<String>),
+    Check(Expr),
+    ForeignKey {
+        columns: Vec<String>,
+        ref_table: ObjectName,
+        ref_columns: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTableStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
+    pub if_not_exists: bool,
     pub name: ObjectName,
     pub columns: Vec<ColumnDef>,
+    pub constraints: Vec<TableConstraint>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DropTableStmt {
+    pub node_type: AstNodeType,
+    pub location: SourceLocation,
+    pub if_exists: bool,
+    pub name: ObjectName,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TruncateTableStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
     pub name: ObjectName,
@@ -112,9 +162,10 @@ pub struct DropTableStmt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlterTableAction {
-    AddColumn(ColumnDef),
+    AddColumn(Box<ColumnDef>),
     DropColumn(String),
     RenameColumn { old_name: String, new_name: String },
+    RenameTable(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +180,7 @@ pub struct AlterTableStmt {
 pub struct CreateIndexStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
+    pub if_not_exists: bool,
     pub name: String,
     pub table: ObjectName,
     pub columns: Vec<String>,
@@ -139,7 +191,19 @@ pub struct CreateIndexStmt {
 pub struct DropIndexStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
+    pub if_exists: bool,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    Values(Vec<Vec<Expr>>),
+    Select(Box<SelectStmt>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnConflictAction {
+    DoNothing,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,7 +212,9 @@ pub struct InsertStmt {
     pub location: SourceLocation,
     pub table: ObjectName,
     pub columns: Vec<String>,
-    pub values: Vec<Vec<Expr>>,
+    pub source: InsertSource,
+    pub on_conflict: Option<OnConflictAction>,
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,8 +228,10 @@ pub struct UpdateStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
     pub table: ObjectName,
+    pub alias: Option<String>,
     pub assignments: Vec<Assignment>,
     pub where_clause: Option<WhereClause>,
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,19 +239,44 @@ pub struct DeleteStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
     pub table: ObjectName,
+    pub alias: Option<String>,
     pub where_clause: Option<WhereClause>,
+    pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CteDef {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query: Box<SelectStmt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOperator {
+    Union,
+    UnionAll,
+    Intersect,
+    Except,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOpClause {
+    pub op: SetOperator,
+    pub right: Box<SelectStmt>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
+    pub with: Vec<CteDef>,
     pub distinct: bool,
     pub projection: Vec<SelectItem>,
-    pub from: FromClause,
+    pub from: Option<FromClause>,
     pub where_clause: Option<WhereClause>,
     pub group_by: Option<GroupByClause>,
     pub having: Option<HavingClause>,
+    pub set_op: Option<Box<SetOpClause>>,
     pub order_by: Option<OrderByClause>,
     pub limit: Option<LimitClause>,
 }
@@ -191,20 +284,27 @@ pub struct SelectStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
     Wildcard,
+    QualifiedWildcard(String),
     Expr { expr: Expr, alias: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TableRef {
-    pub name: ObjectName,
-    pub alias: Option<String>,
+pub enum TableFactor {
+    Table {
+        name: ObjectName,
+        alias: Option<String>,
+    },
+    Derived {
+        query: Box<SelectStmt>,
+        alias: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FromClause {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
-    pub base: TableRef,
+    pub base: TableFactor,
     pub joins: Vec<JoinClause>,
 }
 
@@ -222,8 +322,9 @@ pub struct JoinClause {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
     pub join_type: JoinType,
-    pub table: TableRef,
+    pub table: TableFactor,
     pub condition: Option<Expr>,
+    pub using_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -264,6 +365,7 @@ pub enum SortDirection {
 pub struct OrderItem {
     pub expr: Expr,
     pub direction: SortDirection,
+    pub nulls_first: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -291,8 +393,11 @@ pub enum BinaryOperator {
     And,
     Or,
     Like,
+    ILike,
     Is,
     IsNot,
+    L2Distance,
+    CosineDistance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,9 +415,28 @@ pub enum Expr {
     Literal(LiteralExpr),
     FuncCall(FuncCallExpr),
     Subquery(SubqueryExpr),
+    Exists(ExistsExpr),
     Cast(CastExpr),
     Between(BetweenExpr),
     InList(InListExpr),
+    Case(CaseExpr),
+    Window(WindowExpr),
+    Wildcard,
+    Parameter(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSpec {
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowExpr {
+    pub node_type: AstNodeType,
+    pub location: SourceLocation,
+    pub func: FuncCallExpr,
+    pub over: WindowSpec,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -351,6 +475,7 @@ pub struct FuncCallExpr {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
     pub name: String,
+    pub distinct: bool,
     pub args: Vec<Expr>,
 }
 
@@ -359,6 +484,14 @@ pub struct SubqueryExpr {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
     pub query: Box<SelectStmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExistsExpr {
+    pub node_type: AstNodeType,
+    pub location: SourceLocation,
+    pub query: Box<SelectStmt>,
+    pub negated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -395,9 +528,19 @@ pub struct InListExpr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CaseExpr {
+    pub node_type: AstNodeType,
+    pub location: SourceLocation,
+    pub operand: Option<Box<Expr>>,
+    pub when_clauses: Vec<(Expr, Expr)>,
+    pub else_clause: Option<Box<Expr>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct BeginStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
+    pub isolation: Option<IsolationLevel>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -410,6 +553,7 @@ pub struct CommitStmt {
 pub struct RollbackStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
+    pub to_savepoint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -417,4 +561,33 @@ pub struct SavepointStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReleaseSavepointStmt {
+    pub node_type: AstNodeType,
+    pub location: SourceLocation,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExplainStmt {
+    pub node_type: AstNodeType,
+    pub location: SourceLocation,
+    pub analyze: bool,
+    pub statement: Box<Statement>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnalyzeStmt {
+    pub node_type: AstNodeType,
+    pub location: SourceLocation,
+    pub table: Option<ObjectName>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VacuumStmt {
+    pub node_type: AstNodeType,
+    pub location: SourceLocation,
+    pub table: Option<ObjectName>,
 }

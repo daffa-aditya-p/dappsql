@@ -1,6 +1,21 @@
 [package]
 name = "dappsql"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
+description = "High-performance ACID relational database engine in Rust with vectorized execution, MVCC, ARIES WAL, B+Tree indexes, and PostgreSQL wire protocol."
+
+[lib]
+name = "dappsql"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dappsql"
+path = "src/bin/dappsql.rs"
 
 [dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

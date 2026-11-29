@@ -1,13 +1,18 @@
 use crate::{
+    checksum::Crc32cHasher,
     dql_err,
     error::{DqlResult, ErrorCode},
 };
 
-pub const PAGE_MAGIC: u32 = 0xDABE_0001;
-pub const PAGE_HEADER_SIZE: usize = 32;
-const SLOT_SIZE: usize = 4;
+pub const PAGE_MAGIC: u32 = 0xDABE_0002;
+pub const PAGE_HEADER_SIZE: usize = 40;
+pub const SLOT_SIZE: usize = 4;
+
+pub const PAGE_FLAG_ALL_VISIBLE: u16 = 0x0001;
+pub const PAGE_FLAG_HAS_DEAD_SLOTS: u16 = 0x0002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
 pub enum PageType {
     Data = 1,
     Index = 2,
@@ -36,17 +41,18 @@ impl PageType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageHeader {
     pub magic: u32,
     pub page_id: u32,
     pub page_type: PageType,
     pub free_space_offset: u16,
     pub slot_count: u16,
+    pub live_count: u16,
     pub flags: u16,
     pub table_id: u32,
     pub next_page_id: u32,
-    pub lsn: u32,
+    pub lsn: u64,
     pub checksum: u32,
 }
 
@@ -56,36 +62,34 @@ pub struct SlotEntry {
     pub length: u16,
 }
 
+/// High-performance slotted page supporting:
+/// - Full 64-bit page LSN for ARIES recovery
+/// - Zero-copy record slice access
+/// - Automatic in-place fragmentation compaction preserving live slot IDs
+/// - Dead-slot reuse
+/// - Zero-allocation hardware-accelerated CRC32C checksum verification
 #[derive(Debug, Clone)]
 pub struct SlottedPage {
     page_size: usize,
     bytes: Vec<u8>,
+    checksum_dirty: bool,
 }
 
 impl SlottedPage {
-    /// Purpose: allocate a zeroed page with a valid header so callers can start
-    /// writing tuples without needing to understand the page byte layout.
-    /// Parameters:
-    /// - `page_id`: stable page identifier.
-    /// - `page_type`: logical page role.
-    /// - `table_id`: owning table.
-    /// - `page_size`: total page bytes.
-    /// Returns: initialized page.
-    /// Errors: returns `StorageError` when page size is too small.
-    /// Complexity: O(page_size) initialization time.
-    /// Thread safety: requires external locking for mutation.
     pub fn new(
         page_id: u32,
         page_type: PageType,
         table_id: u32,
         page_size: usize,
     ) -> DqlResult<Self> {
-        if page_size < PAGE_HEADER_SIZE + SLOT_SIZE {
+        if page_size < PAGE_HEADER_SIZE + SLOT_SIZE || page_size > u16::MAX as usize {
             return Err(dql_err!(
                 ErrorCode::StorageError,
                 "slotted_page::new",
-                "page size {} too small",
-                page_size
+                "invalid page size {} (must be in {}..={})",
+                page_size,
+                PAGE_HEADER_SIZE + SLOT_SIZE,
+                u16::MAX
             ));
         }
         let mut bytes = vec![0_u8; page_size];
@@ -95,6 +99,7 @@ impl SlottedPage {
             page_type,
             free_space_offset: page_size as u16,
             slot_count: 0,
+            live_count: 0,
             flags: 0,
             table_id,
             next_page_id: 0,
@@ -102,101 +107,380 @@ impl SlottedPage {
             checksum: 0,
         };
         write_header(&mut bytes, &header);
-        let mut page = Self { page_size, bytes };
+        let mut page = Self {
+            page_size,
+            bytes,
+            checksum_dirty: true,
+        };
         page.refresh_checksum();
         Ok(page)
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> DqlResult<Self> {
-        if bytes.len() < PAGE_HEADER_SIZE {
+        if bytes.len() < PAGE_HEADER_SIZE || bytes.len() > u16::MAX as usize {
             return Err(dql_err!(
                 ErrorCode::StorageError,
                 "slotted_page::from_bytes",
-                "page too small"
+                "invalid page byte length {}",
+                bytes.len()
             ));
         }
         let page = Self {
             page_size: bytes.len(),
             bytes,
+            checksum_dirty: false,
         };
         let header = page.header()?;
         if header.magic != PAGE_MAGIC {
             return Err(dql_err!(
                 ErrorCode::StorageError,
                 "slotted_page::from_bytes",
-                "bad page magic"
+                "bad page magic 0x{:08x}",
+                header.magic
+            ));
+        }
+        let slot_dir_end = PAGE_HEADER_SIZE + header.slot_count as usize * SLOT_SIZE;
+        if (header.free_space_offset as usize) < slot_dir_end
+            || (header.free_space_offset as usize) > page.page_size
+        {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "slotted_page::from_bytes",
+                "corrupted page offsets (free_space_offset={}, slot_dir_end={}, page_size={})",
+                header.free_space_offset,
+                slot_dir_end,
+                page.page_size
             ));
         }
         page.verify_checksum()?;
         Ok(page)
     }
 
+    #[inline]
     pub fn header(&self) -> DqlResult<PageHeader> {
         read_header(&self.bytes)
     }
 
+    #[inline]
+    pub fn page_id(&self) -> u32 {
+        u32::from_le_bytes([self.bytes[4], self.bytes[5], self.bytes[6], self.bytes[7]])
+    }
+
+    #[inline]
+    pub fn table_id(&self) -> u32 {
+        u32::from_le_bytes([
+            self.bytes[20],
+            self.bytes[21],
+            self.bytes[22],
+            self.bytes[23],
+        ])
+    }
+
+    #[inline]
+    pub fn lsn(&self) -> u64 {
+        u64::from_le_bytes([
+            self.bytes[28],
+            self.bytes[29],
+            self.bytes[30],
+            self.bytes[31],
+            self.bytes[32],
+            self.bytes[33],
+            self.bytes[34],
+            self.bytes[35],
+        ])
+    }
+
+    #[inline]
+    pub fn next_page_id(&self) -> u32 {
+        u32::from_le_bytes([
+            self.bytes[24],
+            self.bytes[25],
+            self.bytes[26],
+            self.bytes[27],
+        ])
+    }
+
+    pub fn set_next_page_id(&mut self, next_page_id: u32) {
+        self.bytes[24..28].copy_from_slice(&next_page_id.to_le_bytes());
+        self.checksum_dirty = true;
+    }
+
+    #[inline]
     pub fn page_size(&self) -> usize {
         self.page_size
     }
 
-    pub fn slot_count(&self) -> usize {
-        self.header().map(|h| h.slot_count as usize).unwrap_or(0)
+    #[inline]
+    pub fn slot_count(&self) -> u16 {
+        u16::from_le_bytes([self.bytes[12], self.bytes[13]])
     }
 
+    #[inline]
+    pub fn live_count(&self) -> u16 {
+        u16::from_le_bytes([self.bytes[14], self.bytes[15]])
+    }
+
+    #[inline]
+    fn free_space_offset(&self) -> usize {
+        u16::from_le_bytes([self.bytes[10], self.bytes[11]]) as usize
+    }
+
+    /// Contiguous free space currently available without compaction.
+    #[inline]
+    pub fn contiguous_free_space(&self) -> usize {
+        let slot_end = PAGE_HEADER_SIZE + self.slot_count() as usize * SLOT_SIZE;
+        self.free_space_offset().saturating_sub(slot_end)
+    }
+
+    /// Total free space including fragmented space recoverable by compaction.
     pub fn free_space(&self) -> DqlResult<usize> {
-        let header = self.header()?;
-        let slot_end = PAGE_HEADER_SIZE + header.slot_count as usize * SLOT_SIZE;
-        let data_start = header.free_space_offset as usize;
-        Ok(data_start.saturating_sub(slot_end))
+        let slot_count = self.slot_count() as usize;
+        let slot_dir_end = PAGE_HEADER_SIZE + slot_count * SLOT_SIZE;
+        let mut live_payload = 0usize;
+        for slot_id in 0..slot_count {
+            let pos = PAGE_HEADER_SIZE + slot_id * SLOT_SIZE;
+            let len = u16::from_le_bytes([self.bytes[pos + 2], self.bytes[pos + 3]]) as usize;
+            live_payload += len;
+        }
+        Ok(self.page_size.saturating_sub(slot_dir_end + live_payload))
     }
 
+    /// Find a reusable tombstoned slot ID, if any.
+    fn find_dead_slot(&self) -> Option<u16> {
+        let slot_count = self.slot_count();
+        if self.live_count() >= slot_count {
+            return None;
+        }
+        for slot_id in 0..slot_count {
+            let pos = PAGE_HEADER_SIZE + slot_id as usize * SLOT_SIZE;
+            let len = u16::from_le_bytes([self.bytes[pos + 2], self.bytes[pos + 3]]);
+            if len == 0 {
+                return Some(slot_id);
+            }
+        }
+        None
+    }
+
+    /// Insert a record payload, automatically reusing dead slots or compacting fragmented space.
     pub fn insert_record(&mut self, record: &[u8]) -> DqlResult<u16> {
-        let required = record.len() + SLOT_SIZE;
-        if self.free_space()? < required {
+        if record.is_empty() || record.len() > u16::MAX as usize {
             return Err(dql_err!(
                 ErrorCode::StorageError,
                 "slotted_page::insert",
-                "page full"
+                "invalid record size {}",
+                record.len()
             ));
         }
+
+        let reuse_slot = self.find_dead_slot();
+        let slot_overhead = if reuse_slot.is_some() { 0 } else { SLOT_SIZE };
+        let required = record.len() + slot_overhead;
+
+        if self.contiguous_free_space() < required {
+            // Check if compacting fragmented dead records frees enough room.
+            if self.free_space()? < required {
+                return Err(dql_err!(
+                    ErrorCode::StorageError,
+                    "slotted_page::insert",
+                    "page full (need {}, available {})",
+                    required,
+                    self.free_space()?
+                ));
+            }
+            self.compact()?;
+            if self.contiguous_free_space() < required {
+                return Err(dql_err!(
+                    ErrorCode::StorageError,
+                    "slotted_page::insert",
+                    "page full after compaction"
+                ));
+            }
+        }
+
         let mut header = self.header()?;
-        let slot_id = header.slot_count;
         let data_end = header.free_space_offset as usize;
         let new_start = data_end - record.len();
         self.bytes[new_start..data_end].copy_from_slice(record);
+
+        let slot_id = if let Some(dead_slot) = reuse_slot {
+            dead_slot
+        } else {
+            let id = header.slot_count;
+            header.slot_count += 1;
+            id
+        };
+
         let slot_pos = PAGE_HEADER_SIZE + slot_id as usize * SLOT_SIZE;
-        self.bytes[slot_pos..slot_pos + 2].copy_from_slice(&(new_start as u16).to_be_bytes());
+        self.bytes[slot_pos..slot_pos + 2].copy_from_slice(&(new_start as u16).to_le_bytes());
         self.bytes[slot_pos + 2..slot_pos + 4]
-            .copy_from_slice(&(record.len() as u16).to_be_bytes());
-        header.slot_count += 1;
+            .copy_from_slice(&(record.len() as u16).to_le_bytes());
+
+        header.live_count += 1;
         header.free_space_offset = new_start as u16;
+        header.flags &= !PAGE_FLAG_ALL_VISIBLE;
         write_header(&mut self.bytes, &header);
-        self.refresh_checksum();
+        self.checksum_dirty = true;
         Ok(slot_id)
     }
 
+    /// Deterministic slot insert/overwrite used by ARIES Redo/Undo replay to restore exact `(page_id, slot_id)`.
+    pub fn restore_slot(&mut self, slot_id: u16, record: &[u8]) -> DqlResult<()> {
+        let mut header = self.header()?;
+        let needs_grow = slot_id >= header.slot_count;
+        let grow_slots = if needs_grow {
+            (slot_id - header.slot_count + 1) as usize
+        } else {
+            0
+        };
+        let required = record.len() + grow_slots * SLOT_SIZE;
+        if self.contiguous_free_space() < required {
+            self.compact()?;
+            header = self.header()?;
+            if self.contiguous_free_space() < required {
+                return Err(dql_err!(
+                    ErrorCode::StorageError,
+                    "slotted_page::restore_slot",
+                    "insufficient page space during WAL replay"
+                ));
+            }
+        }
+        if needs_grow {
+            for s in header.slot_count..=slot_id {
+                let pos = PAGE_HEADER_SIZE + s as usize * SLOT_SIZE;
+                self.bytes[pos..pos + 4].fill(0);
+            }
+            header.slot_count = slot_id + 1;
+        }
+        let slot_pos = PAGE_HEADER_SIZE + slot_id as usize * SLOT_SIZE;
+        let old_len = u16::from_le_bytes([self.bytes[slot_pos + 2], self.bytes[slot_pos + 3]]);
+
+        let data_end = header.free_space_offset as usize;
+        let new_start = data_end - record.len();
+        self.bytes[new_start..data_end].copy_from_slice(record);
+        self.bytes[slot_pos..slot_pos + 2].copy_from_slice(&(new_start as u16).to_le_bytes());
+        self.bytes[slot_pos + 2..slot_pos + 4]
+            .copy_from_slice(&(record.len() as u16).to_le_bytes());
+        if old_len == 0 {
+            header.live_count += 1;
+        }
+        header.free_space_offset = new_start as u16;
+        write_header(&mut self.bytes, &header);
+        self.checksum_dirty = true;
+        Ok(())
+    }
+
+    /// Defragment the page by packing all live records tightly at the end of the page,
+    /// preserving every live slot's `slot_id` so secondary index pointers remain valid.
+    pub fn compact(&mut self) -> DqlResult<()> {
+        let mut header = self.header()?;
+        let slot_count = header.slot_count as usize;
+        let mut live_records: Vec<(usize, Vec<u8>)> =
+            Vec::with_capacity(header.live_count as usize);
+
+        for slot_id in 0..slot_count {
+            let pos = PAGE_HEADER_SIZE + slot_id * SLOT_SIZE;
+            let offset = u16::from_le_bytes([self.bytes[pos], self.bytes[pos + 1]]) as usize;
+            let length = u16::from_le_bytes([self.bytes[pos + 2], self.bytes[pos + 3]]) as usize;
+            if length > 0 {
+                if offset + length > self.page_size {
+                    return Err(dql_err!(
+                        ErrorCode::StorageError,
+                        "slotted_page::compact",
+                        "corrupt slot {} bounds ({}+{} > {})",
+                        slot_id,
+                        offset,
+                        length,
+                        self.page_size
+                    ));
+                }
+                live_records.push((slot_id, self.bytes[offset..offset + length].to_vec()));
+            }
+        }
+
+        // Trim trailing dead slots if any so slot directory can shrink cleanly when tail is dead.
+        let mut new_slot_count = slot_count;
+        while new_slot_count > 0 {
+            let pos = PAGE_HEADER_SIZE + (new_slot_count - 1) * SLOT_SIZE;
+            let length = u16::from_le_bytes([self.bytes[pos + 2], self.bytes[pos + 3]]);
+            if length == 0 {
+                new_slot_count -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let slot_dir_end = PAGE_HEADER_SIZE + new_slot_count * SLOT_SIZE;
+        self.bytes[slot_dir_end..].fill(0);
+
+        let mut cursor = self.page_size;
+        for (slot_id, payload) in live_records {
+            cursor -= payload.len();
+            self.bytes[cursor..cursor + payload.len()].copy_from_slice(&payload);
+            let pos = PAGE_HEADER_SIZE + slot_id * SLOT_SIZE;
+            self.bytes[pos..pos + 2].copy_from_slice(&(cursor as u16).to_le_bytes());
+            self.bytes[pos + 2..pos + 4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        }
+
+        header.slot_count = new_slot_count as u16;
+        header.free_space_offset = cursor as u16;
+        if header.live_count == header.slot_count {
+            header.flags &= !PAGE_FLAG_HAS_DEAD_SLOTS;
+        }
+        write_header(&mut self.bytes, &header);
+        self.checksum_dirty = true;
+        Ok(())
+    }
+
+    #[inline]
     pub fn get_slot(&self, slot_id: u16) -> DqlResult<Option<SlotEntry>> {
-        let header = self.header()?;
-        if slot_id >= header.slot_count {
+        let slot_count = self.slot_count();
+        if slot_id >= slot_count {
             return Ok(None);
         }
         let pos = PAGE_HEADER_SIZE + slot_id as usize * SLOT_SIZE;
-        let offset = u16::from_be_bytes([self.bytes[pos], self.bytes[pos + 1]]);
-        let length = u16::from_be_bytes([self.bytes[pos + 2], self.bytes[pos + 3]]);
+        let offset = u16::from_le_bytes([self.bytes[pos], self.bytes[pos + 1]]);
+        let length = u16::from_le_bytes([self.bytes[pos + 2], self.bytes[pos + 3]]);
         if length == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(SlotEntry { offset, length }))
+            return Ok(None);
         }
+        let end = offset as usize + length as usize;
+        if end > self.page_size {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "slotted_page::get_slot",
+                "slot {} out of bounds",
+                slot_id
+            ));
+        }
+        Ok(Some(SlotEntry { offset, length }))
     }
 
-    pub fn read_record(&self, slot_id: u16) -> DqlResult<Option<Vec<u8>>> {
+    /// Zero-copy read of a live record's bytes.
+    #[inline]
+    pub fn read_record_slice(&self, slot_id: u16) -> DqlResult<Option<&[u8]>> {
         let Some(slot) = self.get_slot(slot_id)? else {
             return Ok(None);
         };
         let start = slot.offset as usize;
         let end = start + slot.length as usize;
-        Ok(Some(self.bytes[start..end].to_vec()))
+        Ok(Some(&self.bytes[start..end]))
+    }
+
+    /// Zero-copy mutable access for fast in-place MVCC header updates (e.g., setting xmax/cmax).
+    #[inline]
+    pub fn read_record_slice_mut(&mut self, slot_id: u16) -> DqlResult<Option<&mut [u8]>> {
+        let Some(slot) = self.get_slot(slot_id)? else {
+            return Ok(None);
+        };
+        self.checksum_dirty = true;
+        let start = slot.offset as usize;
+        let end = start + slot.length as usize;
+        Ok(Some(&mut self.bytes[start..end]))
+    }
+
+    /// Owned copy convenience method (backwards-compatible).
+    pub fn read_record(&self, slot_id: u16) -> DqlResult<Option<Vec<u8>>> {
+        Ok(self.read_record_slice(slot_id)?.map(|s| s.to_vec()))
     }
 
     pub fn overwrite_record(&mut self, slot_id: u16, bytes: &[u8]) -> DqlResult<()> {
@@ -212,18 +496,20 @@ impl SlottedPage {
             return Err(dql_err!(
                 ErrorCode::StorageError,
                 "slotted_page::overwrite",
-                "overwrite requires fixed-size update"
+                "overwrite requires fixed-size update (expected {}, got {})",
+                slot.length,
+                bytes.len()
             ));
         }
         let start = slot.offset as usize;
         let end = start + slot.length as usize;
         self.bytes[start..end].copy_from_slice(bytes);
-        self.refresh_checksum();
+        self.checksum_dirty = true;
         Ok(())
     }
 
     pub fn delete_record(&mut self, slot_id: u16) -> DqlResult<()> {
-        let header = self.header()?;
+        let mut header = self.header()?;
         if slot_id >= header.slot_count {
             return Err(dql_err!(
                 ErrorCode::NotFound,
@@ -233,100 +519,141 @@ impl SlottedPage {
             ));
         }
         let pos = PAGE_HEADER_SIZE + slot_id as usize * SLOT_SIZE;
-        self.bytes[pos + 2..pos + 4].copy_from_slice(&0_u16.to_be_bytes());
-        self.refresh_checksum();
+        let old_len = u16::from_le_bytes([self.bytes[pos + 2], self.bytes[pos + 3]]);
+        if old_len > 0 {
+            self.bytes[pos..pos + 4].fill(0);
+            header.live_count = header.live_count.saturating_sub(1);
+            header.flags |= PAGE_FLAG_HAS_DEAD_SLOTS;
+            header.flags &= !PAGE_FLAG_ALL_VISIBLE;
+            write_header(&mut self.bytes, &header);
+            self.checksum_dirty = true;
+        }
         Ok(())
     }
 
-    pub fn set_lsn(&mut self, lsn: u32) -> DqlResult<()> {
-        let mut header = self.header()?;
-        header.lsn = lsn;
-        write_header(&mut self.bytes, &header);
-        self.refresh_checksum();
+    pub fn set_lsn(&mut self, lsn: u64) -> DqlResult<()> {
+        self.bytes[28..36].copy_from_slice(&lsn.to_le_bytes());
+        self.checksum_dirty = true;
         Ok(())
+    }
+
+    /// Ensure checksum is up-to-date and return the raw page slice ready for persistence.
+    pub fn as_persisted_bytes(&mut self) -> &[u8] {
+        if self.checksum_dirty {
+            self.refresh_checksum();
+        }
+        &self.bytes
     }
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    fn refresh_checksum(&mut self) {
-        self.bytes[28..32].copy_from_slice(&0_u32.to_be_bytes());
-        let checksum = crc32(&self.bytes);
-        self.bytes[28..32].copy_from_slice(&checksum.to_be_bytes());
+    /// Zero-allocation streaming CRC32C calculation (hashes header[0..36] + zeroed checksum[4] + body[40..]).
+    pub fn refresh_checksum(&mut self) {
+        let checksum = compute_page_crc32c(&self.bytes);
+        self.bytes[36..40].copy_from_slice(&checksum.to_le_bytes());
+        self.checksum_dirty = false;
     }
 
-    fn verify_checksum(&self) -> DqlResult<()> {
-        let stored = u32::from_be_bytes(self.bytes[28..32].try_into().unwrap());
-        let mut copy = self.bytes.clone();
-        copy[28..32].copy_from_slice(&0_u32.to_be_bytes());
-        let actual = crc32(&copy);
+    pub fn verify_checksum(&self) -> DqlResult<()> {
+        let stored = u32::from_le_bytes([
+            self.bytes[36],
+            self.bytes[37],
+            self.bytes[38],
+            self.bytes[39],
+        ]);
+        let actual = compute_page_crc32c(&self.bytes);
         if stored != actual {
             return Err(dql_err!(
                 ErrorCode::StorageError,
                 "slotted_page::verify",
-                "page checksum mismatch"
+                "page {} checksum mismatch (stored=0x{:08x}, actual=0x{:08x})",
+                self.page_id(),
+                stored,
+                actual
             ));
         }
         Ok(())
     }
 }
 
+#[inline]
+fn compute_page_crc32c(bytes: &[u8]) -> u32 {
+    let mut hasher = Crc32cHasher::new();
+    hasher.update(&bytes[0..36]);
+    hasher.update(&[0u8; 4]);
+    hasher.update(&bytes[40..]);
+    hasher.finalize()
+}
+
 fn write_header(target: &mut [u8], header: &PageHeader) {
-    target[0..4].copy_from_slice(&header.magic.to_be_bytes());
-    target[4..8].copy_from_slice(&header.page_id.to_be_bytes());
-    target[8..10].copy_from_slice(&(header.page_type as u16).to_be_bytes());
-    target[10..12].copy_from_slice(&header.free_space_offset.to_be_bytes());
-    target[12..14].copy_from_slice(&header.slot_count.to_be_bytes());
-    target[14..16].copy_from_slice(&header.flags.to_be_bytes());
-    target[16..20].copy_from_slice(&header.table_id.to_be_bytes());
-    target[20..24].copy_from_slice(&header.next_page_id.to_be_bytes());
-    target[24..28].copy_from_slice(&header.lsn.to_be_bytes());
-    target[28..32].copy_from_slice(&header.checksum.to_be_bytes());
+    target[0..4].copy_from_slice(&header.magic.to_le_bytes());
+    target[4..8].copy_from_slice(&header.page_id.to_le_bytes());
+    target[8..10].copy_from_slice(&(header.page_type as u16).to_le_bytes());
+    target[10..12].copy_from_slice(&header.free_space_offset.to_le_bytes());
+    target[12..14].copy_from_slice(&header.slot_count.to_le_bytes());
+    target[14..16].copy_from_slice(&header.live_count.to_le_bytes());
+    target[16..18].copy_from_slice(&header.flags.to_le_bytes());
+    target[18..20].copy_from_slice(&0_u16.to_le_bytes());
+    target[20..24].copy_from_slice(&header.table_id.to_le_bytes());
+    target[24..28].copy_from_slice(&header.next_page_id.to_le_bytes());
+    target[28..36].copy_from_slice(&header.lsn.to_le_bytes());
+    target[36..40].copy_from_slice(&header.checksum.to_le_bytes());
 }
 
 fn read_header(bytes: &[u8]) -> DqlResult<PageHeader> {
+    if bytes.len() < PAGE_HEADER_SIZE {
+        return Err(dql_err!(
+            ErrorCode::StorageError,
+            "slotted_page::read_header",
+            "page smaller than header"
+        ));
+    }
     Ok(PageHeader {
-        magic: u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
-        page_id: u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
-        page_type: PageType::from_u16(u16::from_be_bytes(bytes[8..10].try_into().unwrap()))?,
-        free_space_offset: u16::from_be_bytes(bytes[10..12].try_into().unwrap()),
-        slot_count: u16::from_be_bytes(bytes[12..14].try_into().unwrap()),
-        flags: u16::from_be_bytes(bytes[14..16].try_into().unwrap()),
-        table_id: u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
-        next_page_id: u32::from_be_bytes(bytes[20..24].try_into().unwrap()),
-        lsn: u32::from_be_bytes(bytes[24..28].try_into().unwrap()),
-        checksum: u32::from_be_bytes(bytes[28..32].try_into().unwrap()),
+        magic: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        page_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        page_type: PageType::from_u16(u16::from_le_bytes([bytes[8], bytes[9]]))?,
+        free_space_offset: u16::from_le_bytes([bytes[10], bytes[11]]),
+        slot_count: u16::from_le_bytes([bytes[12], bytes[13]]),
+        live_count: u16::from_le_bytes([bytes[14], bytes[15]]),
+        flags: u16::from_le_bytes([bytes[16], bytes[17]]),
+        table_id: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+        next_page_id: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+        lsn: u64::from_le_bytes([
+            bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33], bytes[34], bytes[35],
+        ]),
+        checksum: u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
     })
 }
 
-pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in bytes {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = 0_u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
+pub use crate::checksum::crc32;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn slotted_page_round_trip() {
+    fn slotted_page_round_trip_and_compaction() {
         let mut page = SlottedPage::new(7, PageType::Data, 11, 256).unwrap();
-        let slot = page.insert_record(b"hello").unwrap();
-        assert_eq!(slot, 0);
-        assert!(page.free_space().unwrap() < 256 - PAGE_HEADER_SIZE);
-        assert_eq!(page.read_record(slot).unwrap().unwrap(), b"hello".to_vec());
-        let loaded = SlottedPage::from_bytes(page.as_bytes().to_vec()).unwrap();
-        assert_eq!(
-            loaded.read_record(slot).unwrap().unwrap(),
-            b"hello".to_vec()
-        );
+        let s0 = page.insert_record(&[1u8; 60]).unwrap();
+        let s1 = page.insert_record(&[2u8; 60]).unwrap();
+        let s2 = page.insert_record(&[3u8; 60]).unwrap();
+        assert_eq!((s0, s1, s2), (0, 1, 2));
+
+        // Page is now nearly full; deleting s0 and s2 should trigger compaction on next insert.
+        page.delete_record(s0).unwrap();
+        page.delete_record(s2).unwrap();
+        let s3 = page.insert_record(&[4u8; 100]).unwrap();
+        // s0 was dead so slot 0 gets reused, while s1 keeps its exact slot ID!
+        assert_eq!(s3, 0);
+        assert_eq!(page.read_record_slice(s1).unwrap().unwrap(), &[2u8; 60]);
+        assert_eq!(page.read_record_slice(s3).unwrap().unwrap(), &[4u8; 100]);
+
+        page.set_lsn(123_456_789_012).unwrap();
+        let persisted = page.as_persisted_bytes().to_vec();
+        let loaded = SlottedPage::from_bytes(persisted).unwrap();
+        assert_eq!(loaded.lsn(), 123_456_789_012);
+        assert_eq!(loaded.read_record_slice(s1).unwrap().unwrap(), &[2u8; 60]);
     }
 }

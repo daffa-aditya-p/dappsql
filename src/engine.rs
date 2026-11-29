@@ -1,0 +1,3388 @@
+use std::{
+    ops::Bound,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
+
+use crate::{
+    catalog::{Catalog, ColumnSchema, ColumnStats, ForeignKeySchema, TableSchema, TableStats},
+    checksum::{FxHashMap, FxHashSet},
+    config::DatabaseConfig,
+    dql_err,
+    error::{DqlResult, ErrorCode},
+    execution::{
+        ColumnVector, DataBatch, ExecOptions, TableDataSource, eval_bool, eval_scalar_expr,
+        execute_plan_with_options, flatten_batches,
+    },
+    index::{BPlusTree, ConcurrentBPlusTree, load_btree_index, save_btree_index},
+    mvcc::{
+        ActiveTransaction, IsolationLevel, Snapshot, TransactionManager, TupleId, TxnUndoAction,
+    },
+    planner::{BoundExpr, IndexBounds, OutputColumn, PhysicalPlan, QueryPlanner, TypedExpr},
+    sql::{ast::*, parser::parse_sql},
+    storage::{
+        AnyPageStore, DiskPageStore, FreeSpaceMap, MemoryPageStore, PageStore, PageType,
+        RecordSchema, RecordVersion, ShardedBufferPool, SlottedPage, VisibilityMap,
+    },
+    types::{CompositeKey, DataType, Row, ScalarValue, SqlKey},
+    wal::{WalManager, WalRecord, WalRecordType},
+};
+
+const PARALLEL_SCAN_MIN_PAGES: usize = 32;
+const MORSEL_PAGES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryResult {
+    Rows {
+        columns: Vec<OutputColumn>,
+        rows: Vec<Row>,
+    },
+    Affected {
+        command_tag: String,
+        rows_affected: u64,
+    },
+    Explain(String),
+}
+
+impl QueryResult {
+    pub fn into_rows(self) -> DqlResult<Vec<Row>> {
+        match self {
+            Self::Rows { rows, .. } => Ok(rows),
+            other => Err(dql_err!(
+                ErrorCode::ExecutionError,
+                "result::into_rows",
+                "expected row result, got {:?}",
+                other
+            )),
+        }
+    }
+
+    /// Format result like PostgreSQL `psql` ASCII table.
+    pub fn format_table(&self) -> String {
+        match self {
+            Self::Explain(text) => text.clone(),
+            Self::Affected {
+                command_tag,
+                rows_affected,
+            } => {
+                if command_tag == "INSERT" {
+                    format!("INSERT 0 {}", rows_affected)
+                } else if matches!(command_tag.as_str(), "UPDATE" | "DELETE") {
+                    format!("{} {}", command_tag, rows_affected)
+                } else {
+                    command_tag.clone()
+                }
+            }
+            Self::Rows { columns, rows } => {
+                if columns.is_empty() {
+                    return "(0 columns)".to_string();
+                }
+                let mut widths: Vec<usize> = columns.iter().map(|c| c.name.len()).collect();
+                let formatted_rows: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let s = if v.is_null() {
+                                    "NULL".to_string()
+                                } else {
+                                    v.to_string()
+                                };
+                                if i < widths.len() {
+                                    widths[i] = widths[i].max(s.len());
+                                }
+                                s
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                let mut out = String::new();
+                for (i, col) in columns.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(" | ");
+                    }
+                    out.push_str(&format!(" {:width$}", col.name, width = widths[i]));
+                }
+                out.push('\n');
+                for (i, &w) in widths.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str("-+-");
+                    }
+                    out.push_str(&"-".repeat(w + 1));
+                }
+                out.push('\n');
+                for r in &formatted_rows {
+                    for (i, cell) in r.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(" | ");
+                        }
+                        let right_align = columns[i].data_type.is_numeric();
+                        if right_align {
+                            out.push_str(&format!(" {:>width$}", cell, width = widths[i]));
+                        } else {
+                            out.push_str(&format!(" {:<width$}", cell, width = widths[i]));
+                        }
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&format!(
+                    "({} {})\n",
+                    rows.len(),
+                    if rows.len() == 1 { "row" } else { "rows" }
+                ));
+                out
+            }
+        }
+    }
+}
+
+/// Bounded SQL query plan cache invalidated automatically whenever catalog DDL or ANALYZE bumps `catalog_version`.
+struct QueryPlanCache {
+    capacity: usize,
+    catalog_version: u64,
+    entries: FxHashMap<String, Arc<PhysicalPlan>>,
+}
+
+impl QueryPlanCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            catalog_version: 0,
+            entries: FxHashMap::default(),
+        }
+    }
+
+    fn get(&self, version: u64, sql: &str) -> Option<Arc<PhysicalPlan>> {
+        if self.capacity == 0 || self.catalog_version != version {
+            return None;
+        }
+        self.entries.get(sql).cloned()
+    }
+
+    fn insert(&mut self, version: u64, sql: String, plan: Arc<PhysicalPlan>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.catalog_version != version {
+            self.entries.clear();
+            self.catalog_version = version;
+        } else if self.entries.len() >= self.capacity {
+            self.entries.clear();
+        }
+        self.entries.insert(sql, plan);
+    }
+}
+
+/// Fine-grained concurrent engine core.
+///
+/// Lock hierarchy (readers NEVER acquire `write_gate` and NEVER block other readers):
+/// 1. `write_gate` (Mutex — writers, DDL, VACUUM, CHECKPOINT only)
+/// 2. `catalog` (RwLock)
+/// 3. `tx_mgr` (RwLock)
+/// 4. `indexes` (RwLock map -> per-index `ConcurrentBPlusTree` RwLock)
+/// 5. `fsm` (Mutex) / `vm` (RwLock)
+/// 6. `buffer_pool` (32-shard RwLock with atomic LRU-2 on cache hits!)
+/// 7. `plan_cache` (independent RwLock)
+struct EngineInner {
+    config: DatabaseConfig,
+    data_dir: Option<PathBuf>,
+    write_gate: Mutex<()>,
+    catalog: RwLock<Catalog>,
+    catalog_version: AtomicU64,
+    buffer_pool: ShardedBufferPool<AnyPageStore>,
+    fsm: Mutex<FxHashMap<u32, FreeSpaceMap>>,
+    vm: RwLock<VisibilityMap>,
+    wal: Option<WalManager>,
+    tx_mgr: RwLock<TransactionManager>,
+    indexes: RwLock<FxHashMap<String, Arc<ConcurrentBPlusTree<CompositeKey, TupleId>>>>,
+    plan_cache: RwLock<QueryPlanCache>,
+}
+
+/// High-concurrency, persistent (or in-memory), ACID Relational Database Engine.
+#[derive(Clone)]
+pub struct Database {
+    inner: Arc<EngineInner>,
+}
+
+/// Per-connection SQL session supporting multi-statement transactions, isolation levels, and savepoints.
+pub struct Session {
+    db: Database,
+    active_txn: Option<ActiveTransaction>,
+    default_isolation: IsolationLevel,
+}
+
+impl Database {
+    /// Open or create a persistent on-disk database at `dir`, running full 3-phase ARIES crash
+    /// recovery and fast-reloading checkpointed B+Tree indexes when up to date.
+    pub fn open(dir: impl AsRef<Path>, config: DatabaseConfig) -> DqlResult<Self> {
+        config.validate()?;
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            dql_err!(
+                ErrorCode::IoError,
+                "database::open",
+                "failed to create data dir {}: {}",
+                dir.display(),
+                e
+            )
+        })?;
+
+        let catalog_path = dir.join("catalog.bin");
+        let pages_path = dir.join("pages.db");
+        let wal_path = dir.join("dappsql.wal");
+
+        let mut catalog = Catalog::load_from_file(&catalog_path)?;
+        let disk_store = DiskPageStore::open(&pages_path, config.page_size as usize)?;
+        let buffer_pool = ShardedBufferPool::new(
+            config.buffer_pool_frames(),
+            config.buffer_pool_shards,
+            AnyPageStore::Disk(disk_store),
+        );
+        let wal = WalManager::open_with_options(&wal_path, config.wal_sync_on_commit)?;
+
+        // Run full 3-phase ARIES crash recovery directly into the sharded buffer pool.
+        let recovery = wal.recover_into_sharded_pool(&buffer_pool, config.page_size as usize)?;
+
+        let mut tx_mgr = TransactionManager::default();
+        tx_mgr.restore_from_recovery(
+            recovery.max_txn_id,
+            recovery.committed_txns.iter().copied(),
+            recovery.aborted_txns.iter().copied(),
+        );
+
+        // Reconcile any newly created heap pages from WAL recovery with catalog page lists.
+        let all_disk_pages = buffer_pool.store().all_page_ids();
+        for pid in all_disk_pages {
+            if let Ok(Some(table_id)) = buffer_pool.with_page(pid, |p| Ok(p.table_id()))
+                && table_id != 0
+            {
+                catalog.register_table_page(table_id, pid);
+            }
+        }
+
+        let plan_cap = config.plan_cache_capacity;
+        let inner = EngineInner {
+            config,
+            data_dir: Some(dir),
+            write_gate: Mutex::new(()),
+            catalog: RwLock::new(catalog),
+            catalog_version: AtomicU64::new(1),
+            buffer_pool,
+            fsm: Mutex::new(FxHashMap::default()),
+            vm: RwLock::new(VisibilityMap::default()),
+            wal: Some(wal),
+            tx_mgr: RwLock::new(tx_mgr),
+            indexes: RwLock::new(FxHashMap::default()),
+            plan_cache: RwLock::new(QueryPlanCache::new(plan_cap)),
+        };
+
+        // Load persistent B+Tree indexes when up to date (LSN >= recovery.max_lsn), else rebuild!
+        let min_valid_lsn = recovery.max_lsn;
+        let clean_recovery = recovery.redo_applied == 0 && recovery.undo_applied == 0;
+        inner.rebuild_runtime_structures(clean_recovery, min_valid_lsn)?;
+
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Create an ultra-fast in-memory ACID database (with sharded buffer pool, MVCC, B+Tree indexes,
+    /// parallel morsel-driven scans, and Vectorized Execution).
+    pub fn open_in_memory() -> DqlResult<Self> {
+        Self::open_in_memory_with_config(DatabaseConfig::default())
+    }
+
+    pub fn open_in_memory_with_config(config: DatabaseConfig) -> DqlResult<Self> {
+        config.validate()?;
+        let store = MemoryPageStore::default();
+        let buffer_pool = ShardedBufferPool::new(
+            config.buffer_pool_frames(),
+            config.buffer_pool_shards,
+            AnyPageStore::Memory(store),
+        );
+        let plan_cap = config.plan_cache_capacity;
+        let inner = EngineInner {
+            config,
+            data_dir: None,
+            write_gate: Mutex::new(()),
+            catalog: RwLock::new(Catalog::bootstrap()),
+            catalog_version: AtomicU64::new(1),
+            buffer_pool,
+            fsm: Mutex::new(FxHashMap::default()),
+            vm: RwLock::new(VisibilityMap::default()),
+            wal: None,
+            tx_mgr: RwLock::new(TransactionManager::default()),
+            indexes: RwLock::new(FxHashMap::default()),
+            plan_cache: RwLock::new(QueryPlanCache::new(plan_cap)),
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    pub fn new_session(&self) -> Session {
+        Session {
+            db: self.clone(),
+            active_txn: None,
+            default_isolation: IsolationLevel::ReadCommitted,
+        }
+    }
+
+    /// Convenience one-shot SQL execution (auto-commits each statement or runs multi-statement script).
+    pub fn execute(&self, sql: &str) -> DqlResult<Vec<QueryResult>> {
+        let mut session = self.new_session();
+        session.execute(sql)
+    }
+
+    /// Execute a single SQL statement and return its result directly.
+    pub fn execute_one(&self, sql: &str) -> DqlResult<QueryResult> {
+        let mut results = self.execute(sql)?;
+        results.pop().ok_or_else(|| {
+            dql_err!(
+                ErrorCode::ExecutionError,
+                "database::execute_one",
+                "SQL input contained no statements"
+            )
+        })
+    }
+
+    /// Execute a parameterized query (`$1`, `$2`, or `?`).
+    pub fn execute_params(&self, sql: &str, params: &[ScalarValue]) -> DqlResult<Vec<QueryResult>> {
+        let mut session = self.new_session();
+        session.execute_params(sql, params)
+    }
+
+    /// Force a clean checkpoint (flush WAL + flush BufferPool + persist B+Tree indexes + save Catalog).
+    pub fn checkpoint(&self) -> DqlResult<()> {
+        let _gate = self.inner.lock_write_gate()?;
+        self.inner.do_checkpoint()
+    }
+
+    /// Return the configured `DatabaseConfig`.
+    pub fn config(&self) -> &DatabaseConfig {
+        &self.inner.config
+    }
+}
+
+impl Session {
+    pub fn in_transaction(&self) -> bool {
+        self.active_txn.is_some()
+    }
+
+    pub fn execute(&mut self, sql: &str) -> DqlResult<Vec<QueryResult>> {
+        self.execute_params(sql, &[])
+    }
+
+    pub fn execute_one(&mut self, sql: &str) -> DqlResult<QueryResult> {
+        let mut results = self.execute(sql)?;
+        results.pop().ok_or_else(|| {
+            dql_err!(
+                ErrorCode::ExecutionError,
+                "session::execute_one",
+                "SQL input contained no statements"
+            )
+        })
+    }
+
+    pub fn execute_params(
+        &mut self,
+        sql: &str,
+        params: &[ScalarValue],
+    ) -> DqlResult<Vec<QueryResult>> {
+        // Ultra-fast Plan Cache hit path for parameterless single-statement SELECT queries:
+        // skips lexing, parsing, binding, and optimization completely and takes ONLY shared locks!
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let cacheable = params.is_empty() && !trimmed.is_empty() && !trimmed.contains(';');
+        if cacheable {
+            let ver = self.db.inner.catalog_version.load(Ordering::Acquire);
+            let cached_plan = self
+                .db
+                .inner
+                .plan_cache
+                .read()
+                .ok()
+                .and_then(|c| c.get(ver, trimmed));
+            if let Some(plan) = cached_plan {
+                let snapshot = self.snapshot_for_read()?;
+                let res = self.db.inner.exec_physical_plan(&plan, &snapshot)?;
+                if let Some(txn) = &mut self.active_txn {
+                    txn.cmd_id += 1;
+                }
+                return Ok(vec![res]);
+            }
+        }
+
+        let statements = parse_sql(sql)?;
+        if cacheable
+            && statements.len() == 1
+            && let Statement::Select(select) = &statements[0]
+        {
+            let ver = self.db.inner.catalog_version.load(Ordering::Acquire);
+            let plan = {
+                let catalog = self.db.inner.read_catalog()?;
+                let mut planner = QueryPlanner::new(&catalog);
+                Arc::new(planner.plan_select(select)?)
+            };
+            if let Ok(mut cache) = self.db.inner.plan_cache.write() {
+                cache.insert(ver, trimmed.to_string(), Arc::clone(&plan));
+            }
+            let snapshot = self.snapshot_for_read()?;
+            let res = self.db.inner.exec_physical_plan(&plan, &snapshot)?;
+            if let Some(txn) = &mut self.active_txn {
+                txn.cmd_id += 1;
+            }
+            return Ok(vec![res]);
+        }
+
+        let mut results = Vec::with_capacity(statements.len());
+        for stmt in statements {
+            results.push(self.execute_statement(&stmt, params)?);
+        }
+        Ok(results)
+    }
+
+    /// Inspect output columns of a single SQL statement without executing it (for PG Extended Query `Describe`).
+    pub fn describe_query(&self, sql: &str) -> DqlResult<Option<Vec<OutputColumn>>> {
+        let statements = parse_sql(sql)?;
+        let Some(stmt) = statements.first() else {
+            return Ok(None);
+        };
+        match stmt {
+            Statement::Select(select) => {
+                let catalog = self.db.inner.read_catalog()?;
+                let mut planner = QueryPlanner::new(&catalog);
+                // If query has `$1` parameters, bind dummy Nulls just to infer output column schema!
+                let dummy = vec![ScalarValue::Null; 32];
+                let mut planner_with_params = QueryPlanner::with_params(&catalog, &dummy);
+                let plan = planner
+                    .plan_select(select)
+                    .or_else(|_| planner_with_params.plan_select(select))?;
+                Ok(Some(plan.schema().to_vec()))
+            }
+            Statement::Explain(_) => Ok(Some(vec![OutputColumn {
+                table_alias: None,
+                name: "QUERY PLAN".to_string(),
+                data_type: DataType::Text,
+                nullable: false,
+            }])),
+            Statement::ShowParam(p) => Ok(Some(vec![OutputColumn {
+                table_alias: None,
+                name: p.clone(),
+                data_type: DataType::Text,
+                nullable: false,
+            }])),
+            _ => Ok(None),
+        }
+    }
+
+    fn execute_statement(
+        &mut self,
+        stmt: &Statement,
+        params: &[ScalarValue],
+    ) -> DqlResult<QueryResult> {
+        match stmt {
+            Statement::Begin(b) => {
+                if self.active_txn.is_some() {
+                    return Err(dql_err!(
+                        ErrorCode::TransactionError,
+                        "session::begin",
+                        "a transaction is already active"
+                    ));
+                }
+                let iso = b.isolation.unwrap_or(self.default_isolation);
+                let mut txn = self.db.inner.write_tx_mgr()?.begin(iso);
+                if let Some(wal) = &self.db.inner.wal {
+                    let lsn = wal.append(WalRecord {
+                        lsn: 0,
+                        prev_lsn: 0,
+                        txn_id: txn.txn_id,
+                        record_type: WalRecordType::Begin,
+                        table_id: 0,
+                        page_id: 0,
+                        slot_id: 0,
+                        redo_data: Vec::new(),
+                        undo_data: Vec::new(),
+                        checksum: 0,
+                    })?;
+                    txn.last_lsn = lsn;
+                }
+                self.active_txn = Some(txn);
+                Ok(QueryResult::Affected {
+                    command_tag: "BEGIN".to_string(),
+                    rows_affected: 0,
+                })
+            }
+
+            Statement::Commit(_) => {
+                let mut txn = self.active_txn.take().ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::TransactionError,
+                        "session::commit",
+                        "no active transaction to commit"
+                    )
+                })?;
+                self.db.inner.commit_txn(&mut txn)?;
+                Ok(QueryResult::Affected {
+                    command_tag: "COMMIT".to_string(),
+                    rows_affected: 0,
+                })
+            }
+
+            Statement::Rollback(rb) => {
+                if let Some(sp_name) = &rb.to_savepoint {
+                    let txn = self.active_txn.as_mut().ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::TransactionError,
+                            "session::rollback_to",
+                            "no active transaction"
+                        )
+                    })?;
+                    let _gate = self.db.inner.lock_write_gate()?;
+                    self.db.inner.rollback_to_savepoint(txn, sp_name)?;
+                    return Ok(QueryResult::Affected {
+                        command_tag: "ROLLBACK".to_string(),
+                        rows_affected: 0,
+                    });
+                }
+                let mut txn = self.active_txn.take().ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::TransactionError,
+                        "session::rollback",
+                        "no active transaction to rollback"
+                    )
+                })?;
+                let _gate = self.db.inner.lock_write_gate()?;
+                self.db.inner.abort_txn(&mut txn)?;
+                Ok(QueryResult::Affected {
+                    command_tag: "ROLLBACK".to_string(),
+                    rows_affected: 0,
+                })
+            }
+
+            Statement::Savepoint(sp) => {
+                let txn = self.active_txn.as_mut().ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::TransactionError,
+                        "session::savepoint",
+                        "SAVEPOINT requires an active transaction"
+                    )
+                })?;
+                txn.savepoints.push(crate::mvcc::Savepoint {
+                    name: sp.name.to_ascii_lowercase(),
+                    cmd_id: txn.cmd_id,
+                    undo_len: txn.undo_log.len(),
+                });
+                Ok(QueryResult::Affected {
+                    command_tag: "SAVEPOINT".to_string(),
+                    rows_affected: 0,
+                })
+            }
+
+            Statement::ReleaseSavepoint(rel) => {
+                let txn = self.active_txn.as_mut().ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::TransactionError,
+                        "session::release",
+                        "RELEASE SAVEPOINT requires an active transaction"
+                    )
+                })?;
+                let lower = rel.name.to_ascii_lowercase();
+                let pos = txn
+                    .savepoints
+                    .iter()
+                    .rposition(|s| s.name == lower)
+                    .ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::NotFound,
+                            "session::release",
+                            "savepoint '{}' does not exist",
+                            rel.name
+                        )
+                    })?;
+                txn.savepoints.truncate(pos);
+                Ok(QueryResult::Affected {
+                    command_tag: "RELEASE".to_string(),
+                    rows_affected: 0,
+                })
+            }
+
+            Statement::Select(select) => {
+                let snapshot = self.snapshot_for_read()?;
+                let res = self.db.inner.exec_select(select, params, &snapshot)?;
+                if let Some(txn) = &mut self.active_txn {
+                    txn.cmd_id += 1;
+                }
+                Ok(res)
+            }
+
+            Statement::Explain(ex) => {
+                let snapshot = self.snapshot_for_read()?;
+                self.db.inner.exec_explain(ex, params, &snapshot)
+            }
+
+            Statement::CreateTable(ct) => {
+                let _gate = self.db.inner.lock_write_gate()?;
+                self.db.inner.exec_create_table(ct)
+            }
+
+            Statement::DropTable(dt) => {
+                let _gate = self.db.inner.lock_write_gate()?;
+                self.db.inner.exec_drop_table(dt)
+            }
+
+            Statement::AlterTable(at) => {
+                let _gate = self.db.inner.lock_write_gate()?;
+                self.db.inner.exec_alter_table(at)
+            }
+
+            Statement::TruncateTable(tt) => {
+                let _gate = self.db.inner.lock_write_gate()?;
+                self.db.inner.exec_truncate_table(tt)
+            }
+
+            Statement::CreateIndex(ci) => {
+                let _gate = self.db.inner.lock_write_gate()?;
+                let snap = self.snapshot_for_read()?;
+                self.db.inner.exec_create_index(ci, &snap)
+            }
+
+            Statement::DropIndex(di) => {
+                let _gate = self.db.inner.lock_write_gate()?;
+                self.db.inner.exec_drop_index(di)
+            }
+
+            Statement::Insert(ins) => {
+                self.with_write_txn(|inner, txn| inner.exec_insert(ins, params, txn))
+            }
+
+            Statement::Update(upd) => {
+                self.with_write_txn(|inner, txn| inner.exec_update(upd, params, txn))
+            }
+
+            Statement::Delete(del) => {
+                self.with_write_txn(|inner, txn| inner.exec_delete(del, params, txn))
+            }
+
+            Statement::Analyze(an) => {
+                let _gate = self.db.inner.lock_write_gate()?;
+                let snap = self.snapshot_for_read()?;
+                self.db.inner.exec_analyze(an, &snap)
+            }
+
+            Statement::Vacuum(vac) => {
+                let _gate = self.db.inner.lock_write_gate()?;
+                self.db.inner.exec_vacuum(vac)
+            }
+
+            Statement::Checkpoint => {
+                let _gate = self.db.inner.lock_write_gate()?;
+                self.db.inner.do_checkpoint()?;
+                Ok(QueryResult::Affected {
+                    command_tag: "CHECKPOINT".to_string(),
+                    rows_affected: 0,
+                })
+            }
+
+            Statement::SetSession { name, value } => {
+                if name == "default_transaction_isolation" || name == "transaction" {
+                    let lower = value.to_ascii_lowercase();
+                    if lower.contains("repeatable") {
+                        self.default_isolation = IsolationLevel::RepeatableRead;
+                    } else if lower.contains("committed") {
+                        self.default_isolation = IsolationLevel::ReadCommitted;
+                    }
+                }
+                Ok(QueryResult::Affected {
+                    command_tag: "SET".to_string(),
+                    rows_affected: 0,
+                })
+            }
+
+            Statement::ShowParam(param) => {
+                let val = match param.as_str() {
+                    "transaction isolation level" | "default_transaction_isolation" => {
+                        match self.default_isolation {
+                            IsolationLevel::ReadCommitted => "read committed".to_string(),
+                            IsolationLevel::RepeatableRead => "repeatable read".to_string(),
+                        }
+                    }
+                    "server_version" => "16.0 (DappsQL 0.3.0)".to_string(),
+                    "server_encoding" | "client_encoding" => "UTF8".to_string(),
+                    "standard_conforming_strings" => "on".to_string(),
+                    "timezone" | "time zone" => "UTC".to_string(),
+                    "datestyle" => "ISO, MDY".to_string(),
+                    "work_mem" => format!("{}kB", self.db.inner.config.work_mem / 1024),
+                    "max_parallel_workers" => self.db.inner.config.effective_workers().to_string(),
+                    _ => String::new(),
+                };
+                Ok(QueryResult::Rows {
+                    columns: vec![OutputColumn {
+                        table_alias: None,
+                        name: param.clone(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    }],
+                    rows: vec![vec![ScalarValue::Text(val)]],
+                })
+            }
+
+            Statement::DiscardAll => Ok(QueryResult::Affected {
+                command_tag: "DISCARD ALL".to_string(),
+                rows_affected: 0,
+            }),
+
+            Statement::ShowTables => {
+                let catalog = self.db.inner.read_catalog()?;
+                let columns = vec![
+                    OutputColumn {
+                        table_alias: None,
+                        name: "schema".to_string(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        table_alias: None,
+                        name: "table_name".to_string(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        table_alias: None,
+                        name: "estimated_rows".to_string(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                ];
+                let rows: Vec<Row> = catalog
+                    .user_tables()
+                    .map(|t| {
+                        vec![
+                            ScalarValue::Text(t.schema_name.clone()),
+                            ScalarValue::Text(t.name.clone()),
+                            ScalarValue::Int64(t.row_count_estimate as i64),
+                        ]
+                    })
+                    .collect();
+                Ok(QueryResult::Rows { columns, rows })
+            }
+
+            Statement::DescribeTable(name) => {
+                let catalog = self.db.inner.read_catalog()?;
+                let (schema_name, table_name) = name.schema_and_name();
+                let table = catalog
+                    .lookup_table(&schema_name, &table_name)
+                    .ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::NotFound,
+                            "session::describe",
+                            "table {}.{} not found",
+                            schema_name,
+                            table_name
+                        )
+                    })?;
+                let columns = vec![
+                    OutputColumn {
+                        table_alias: None,
+                        name: "column".to_string(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        table_alias: None,
+                        name: "type".to_string(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        table_alias: None,
+                        name: "nullable".to_string(),
+                        data_type: DataType::Bool,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        table_alias: None,
+                        name: "primary_key".to_string(),
+                        data_type: DataType::Bool,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        table_alias: None,
+                        name: "unique".to_string(),
+                        data_type: DataType::Bool,
+                        nullable: false,
+                    },
+                ];
+                let rows = table
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        vec![
+                            ScalarValue::Text(c.name.clone()),
+                            ScalarValue::Text(c.data_type.type_name()),
+                            ScalarValue::Bool(c.nullable),
+                            ScalarValue::Bool(c.is_primary_key),
+                            ScalarValue::Bool(c.is_unique),
+                        ]
+                    })
+                    .collect();
+                Ok(QueryResult::Rows { columns, rows })
+            }
+        }
+    }
+
+    fn snapshot_for_read(&self) -> DqlResult<Snapshot> {
+        let tx_mgr = self.db.inner.read_tx_mgr()?;
+        if let Some(txn) = &self.active_txn {
+            match txn.isolation {
+                IsolationLevel::RepeatableRead => {
+                    let mut snap = txn.snapshot.clone();
+                    snap.current_cmd = txn.cmd_id;
+                    Ok(snap)
+                }
+                IsolationLevel::ReadCommitted => Ok(tx_mgr.take_snapshot(txn.txn_id, txn.cmd_id)),
+            }
+        } else {
+            Ok(tx_mgr.take_snapshot(0, 1))
+        }
+    }
+
+    fn with_write_txn<F>(&mut self, op: F) -> DqlResult<QueryResult>
+    where
+        F: FnOnce(&EngineInner, &mut ActiveTransaction) -> DqlResult<QueryResult>,
+    {
+        let _gate = self.db.inner.lock_write_gate()?;
+        if let Some(txn) = &mut self.active_txn {
+            let undo_checkpoint = txn.undo_log.len();
+            if txn.isolation == IsolationLevel::ReadCommitted {
+                txn.snapshot = self
+                    .db
+                    .inner
+                    .read_tx_mgr()?
+                    .take_snapshot(txn.txn_id, txn.cmd_id);
+            } else {
+                txn.snapshot.current_cmd = txn.cmd_id;
+            }
+            match op(&self.db.inner, txn) {
+                Ok(res) => {
+                    txn.cmd_id += 1;
+                    Ok(res)
+                }
+                Err(err) => {
+                    let _ = self.db.inner.undo_to_len(txn, undo_checkpoint);
+                    Err(err)
+                }
+            }
+        } else {
+            let mut txn = self.db.inner.write_tx_mgr()?.begin(self.default_isolation);
+            if let Some(wal) = &self.db.inner.wal {
+                let lsn = wal.append(WalRecord {
+                    lsn: 0,
+                    prev_lsn: 0,
+                    txn_id: txn.txn_id,
+                    record_type: WalRecordType::Begin,
+                    table_id: 0,
+                    page_id: 0,
+                    slot_id: 0,
+                    redo_data: Vec::new(),
+                    undo_data: Vec::new(),
+                    checksum: 0,
+                })?;
+                txn.last_lsn = lsn;
+            }
+            match op(&self.db.inner, &mut txn) {
+                Ok(res) => {
+                    self.db.inner.commit_txn(&mut txn)?;
+                    Ok(res)
+                }
+                Err(err) => {
+                    let _ = self.db.inner.abort_txn(&mut txn);
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(mut txn) = self.active_txn.take()
+            && let Ok(_gate) = self.db.inner.write_gate.lock()
+        {
+            let _ = self.db.inner.abort_txn(&mut txn);
+        }
+    }
+}
+
+impl EngineInner {
+    fn lock_write_gate(&self) -> DqlResult<std::sync::MutexGuard<'_, ()>> {
+        self.write_gate
+            .lock()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::write_gate", "lock poisoned"))
+    }
+
+    fn read_catalog(&self) -> DqlResult<std::sync::RwLockReadGuard<'_, Catalog>> {
+        self.catalog
+            .read()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::catalog", "lock poisoned"))
+    }
+
+    fn write_catalog(&self) -> DqlResult<std::sync::RwLockWriteGuard<'_, Catalog>> {
+        self.catalog
+            .write()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::catalog", "lock poisoned"))
+    }
+
+    fn read_tx_mgr(&self) -> DqlResult<std::sync::RwLockReadGuard<'_, TransactionManager>> {
+        self.tx_mgr
+            .read()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::tx_mgr", "lock poisoned"))
+    }
+
+    fn write_tx_mgr(&self) -> DqlResult<std::sync::RwLockWriteGuard<'_, TransactionManager>> {
+        self.tx_mgr
+            .write()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::tx_mgr", "lock poisoned"))
+    }
+
+    fn get_index(&self, name: &str) -> Option<Arc<ConcurrentBPlusTree<CompositeKey, TupleId>>> {
+        self.indexes.read().ok().and_then(|m| m.get(name).cloned())
+    }
+
+    fn bump_catalog_version(&self) {
+        self.catalog_version.fetch_add(1, Ordering::Release);
+    }
+
+    fn index_file_path(&self, index_name: &str) -> Option<PathBuf> {
+        self.data_dir
+            .as_ref()
+            .map(|dir| dir.join("indexes").join(format!("{}.idx", index_name)))
+    }
+
+    fn persist_catalog(&self) -> DqlResult<()> {
+        if let Some(dir) = &self.data_dir {
+            self.read_catalog()?.save_to_file(dir.join("catalog.bin"))?;
+        }
+        Ok(())
+    }
+
+    fn do_checkpoint(&self) -> DqlResult<()> {
+        if let Some(wal) = &self.wal {
+            wal.flush()?;
+        }
+        self.buffer_pool.flush_all()?;
+        let checkpoint_lsn = if let Some(wal) = &self.wal {
+            let att = std::collections::BTreeMap::new();
+            let dpt = self.buffer_pool.dirty_page_table();
+            wal.write_checkpoint(&att, &dpt)?
+        } else {
+            0
+        };
+        // Persist all B+Tree indexes atomically with the checkpoint WAL LSN watermark!
+        if self.data_dir.is_some() {
+            let idx_snapshot: Vec<(String, Arc<ConcurrentBPlusTree<CompositeKey, TupleId>>)> = {
+                let guard = self.indexes.read().map_err(|_| {
+                    dql_err!(
+                        ErrorCode::Internal,
+                        "engine::checkpoint",
+                        "index lock poisoned"
+                    )
+                })?;
+                guard
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                    .collect()
+            };
+            for (name, tree) in idx_snapshot {
+                if let Some(path) = self.index_file_path(&name) {
+                    tree.read_with(|inner| {
+                        save_btree_index(&path, checkpoint_lsn, self.config.btree_order, inner)
+                    })??;
+                }
+            }
+        }
+        self.persist_catalog()?;
+        Ok(())
+    }
+
+    fn rebuild_runtime_structures(
+        &self,
+        clean_recovery: bool,
+        min_valid_lsn: u64,
+    ) -> DqlResult<()> {
+        let snap = self.read_tx_mgr()?.take_snapshot(0, 1);
+        let (tables, all_indexes): (Vec<TableSchema>, Vec<crate::catalog::IndexSchema>) = {
+            let cat = self.read_catalog()?;
+            (
+                cat.user_tables().cloned().collect(),
+                cat.all_indexes().cloned().collect(),
+            )
+        };
+
+        // 1. Rebuild FreeSpaceMaps and live row counts.
+        for table in &tables {
+            let mut fsm = FreeSpaceMap::default();
+            let mut live_rows = 0u64;
+            let tx_mgr = self.read_tx_mgr()?;
+            for &pid in &table.pages {
+                if let Some((free, count)) = self.buffer_pool.with_page(pid, |page| {
+                    let free = page.free_space()?;
+                    let mut c = 0u64;
+                    for slot in 0..page.slot_count() {
+                        if let Some(raw) = page.read_record_slice(slot)? {
+                            let hdr = RecordSchema::decode_header(raw)?;
+                            if tx_mgr.is_visible(hdr, &snap) {
+                                c += 1;
+                            }
+                        }
+                    }
+                    Ok((free, c))
+                })? {
+                    fsm.update(pid, free);
+                    live_rows += count;
+                }
+            }
+            drop(tx_mgr);
+            self.fsm
+                .lock()
+                .map_err(|_| dql_err!(ErrorCode::Internal, "engine::fsm", "lock poisoned"))?
+                .insert(table.table_id, fsm);
+            let mut cat = self.write_catalog()?;
+            if let Some(t) = cat.lookup_table_mut(table.table_id) {
+                t.row_count_estimate = live_rows;
+                t.stats.live_rows = live_rows;
+                t.stats.page_count = t.pages.len() as u64;
+            }
+        }
+
+        // 2. Fast-load persisted B+Tree indexes on clean checkpointed restart; fallback to heap bulk_load!
+        for idx_schema in all_indexes {
+            if clean_recovery
+                && let Some(path) = self.index_file_path(&idx_schema.name)
+                && let Ok(Some((_, tree))) =
+                    load_btree_index(&path, min_valid_lsn, self.config.btree_order)
+            {
+                self.indexes
+                    .write()
+                    .map_err(|_| dql_err!(ErrorCode::Internal, "engine::indexes", "lock poisoned"))?
+                    .insert(
+                        idx_schema.name.clone(),
+                        Arc::new(ConcurrentBPlusTree::from_tree(tree)),
+                    );
+                continue;
+            }
+            let Some(table) = self
+                .read_catalog()?
+                .lookup_table_by_id(idx_schema.table_id)
+                .cloned()
+            else {
+                continue;
+            };
+            self.build_btree_index(&table, &idx_schema, &snap)?;
+        }
+        Ok(())
+    }
+
+    fn build_btree_index(
+        &self,
+        table: &TableSchema,
+        idx_schema: &crate::catalog::IndexSchema,
+        snap: &Snapshot,
+    ) -> DqlResult<()> {
+        let col_ordinals: Vec<usize> = idx_schema
+            .column_ids
+            .iter()
+            .filter_map(|&cid| table.column_by_id(cid).map(|(ord, _)| ord))
+            .collect();
+        let rec_schema = RecordSchema::new(table.columns.clone());
+        let mut pairs: Vec<(CompositeKey, TupleId)> = Vec::new();
+        let tx_mgr = self.read_tx_mgr()?;
+
+        for &pid in &table.pages {
+            if let Some(entries) = self.buffer_pool.with_page(pid, |page| {
+                let mut local = Vec::new();
+                for slot in 0..page.slot_count() {
+                    if let Some(raw) = page.read_record_slice(slot)? {
+                        let hdr = RecordSchema::decode_header(raw)?;
+                        if tx_mgr.is_visible(hdr, snap) {
+                            let vals = rec_schema.decode_projected(raw, &col_ordinals)?;
+                            let key = CompositeKey(vals.iter().map(ScalarValue::to_key).collect());
+                            local.push((
+                                key,
+                                TupleId {
+                                    page_id: pid,
+                                    slot_id: slot,
+                                },
+                            ));
+                        }
+                    }
+                }
+                Ok(local)
+            })? {
+                pairs.extend(entries);
+            }
+        }
+        drop(tx_mgr);
+
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if idx_schema.is_unique {
+            for win in pairs.windows(2) {
+                if !win[0].0.has_null() && win[0].0 == win[1].0 {
+                    return Err(dql_err!(
+                        ErrorCode::ConstraintViolation,
+                        "index::build",
+                        "duplicate key violation while building unique index '{}'",
+                        idx_schema.name
+                    ));
+                }
+            }
+        }
+
+        let mut tree = BPlusTree::new(self.config.btree_order)?;
+        tree.bulk_load(&pairs);
+        self.indexes
+            .write()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::indexes", "lock poisoned"))?
+            .insert(
+                idx_schema.name.clone(),
+                Arc::new(ConcurrentBPlusTree::from_tree(tree)),
+            );
+        Ok(())
+    }
+
+    fn commit_txn(&self, txn: &mut ActiveTransaction) -> DqlResult<()> {
+        if let Some(wal) = &self.wal {
+            let lsn = wal.append_and_flush(WalRecord {
+                lsn: 0,
+                prev_lsn: txn.last_lsn,
+                txn_id: txn.txn_id,
+                record_type: WalRecordType::Commit,
+                table_id: 0,
+                page_id: 0,
+                slot_id: 0,
+                redo_data: Vec::new(),
+                undo_data: Vec::new(),
+                checksum: 0,
+            })?;
+            txn.last_lsn = lsn;
+        }
+        self.write_tx_mgr()?.commit(txn);
+        Ok(())
+    }
+
+    fn abort_txn(&self, txn: &mut ActiveTransaction) -> DqlResult<()> {
+        self.undo_to_len(txn, 0)?;
+        if let Some(wal) = &self.wal {
+            let lsn = wal.append_and_flush(WalRecord {
+                lsn: 0,
+                prev_lsn: txn.last_lsn,
+                txn_id: txn.txn_id,
+                record_type: WalRecordType::Rollback,
+                table_id: 0,
+                page_id: 0,
+                slot_id: 0,
+                redo_data: Vec::new(),
+                undo_data: Vec::new(),
+                checksum: 0,
+            })?;
+            txn.last_lsn = lsn;
+        }
+        self.write_tx_mgr()?.abort(txn);
+        Ok(())
+    }
+
+    fn rollback_to_savepoint(&self, txn: &mut ActiveTransaction, name: &str) -> DqlResult<()> {
+        let lower = name.to_ascii_lowercase();
+        let pos = txn
+            .savepoints
+            .iter()
+            .rposition(|s| s.name == lower)
+            .ok_or_else(|| {
+                dql_err!(
+                    ErrorCode::NotFound,
+                    "txn::rollback_to_savepoint",
+                    "savepoint '{}' does not exist",
+                    name
+                )
+            })?;
+        let target_undo_len = txn.savepoints[pos].undo_len;
+        txn.savepoints.truncate(pos + 1);
+        self.undo_to_len(txn, target_undo_len)?;
+        txn.cmd_id += 1;
+        Ok(())
+    }
+
+    fn undo_to_len(&self, txn: &mut ActiveTransaction, target_len: usize) -> DqlResult<()> {
+        while txn.undo_log.len() > target_len {
+            let action = txn.undo_log.pop().unwrap();
+            match action {
+                TxnUndoAction::UndoInsert { table_id, tuple_id } => {
+                    let table_opt = self.read_catalog()?.lookup_table_by_id(table_id).cloned();
+                    let raw_opt = self
+                        .buffer_pool
+                        .with_page(tuple_id.page_id, |p| {
+                            Ok(p.read_record_slice(tuple_id.slot_id)?.map(|s| s.to_vec()))
+                        })?
+                        .flatten();
+
+                    if let (Some(table), Some(raw)) = (table_opt, raw_opt) {
+                        let rec_schema = RecordSchema::new(table.columns.clone());
+                        if let Ok(ver) = rec_schema.decode(&raw) {
+                            self.remove_from_table_indexes(&table, &ver.values, tuple_id)?;
+                        }
+                    }
+
+                    let clr_lsn = if let Some(wal) = &self.wal {
+                        let lsn = wal.append(WalRecord {
+                            lsn: 0,
+                            prev_lsn: txn.last_lsn,
+                            txn_id: txn.txn_id,
+                            record_type: WalRecordType::Clr,
+                            table_id,
+                            page_id: tuple_id.page_id,
+                            slot_id: tuple_id.slot_id,
+                            redo_data: Vec::new(),
+                            undo_data: Vec::new(),
+                            checksum: 0,
+                        })?;
+                        txn.last_lsn = lsn;
+                        lsn
+                    } else {
+                        0
+                    };
+
+                    let _ = self.buffer_pool.with_page_mut(tuple_id.page_id, |p| {
+                        if p.get_slot(tuple_id.slot_id)?.is_some() {
+                            p.delete_record(tuple_id.slot_id)?;
+                        }
+                        if clr_lsn > 0 {
+                            p.set_lsn(clr_lsn)?;
+                        }
+                        Ok(())
+                    });
+                    self.write_catalog()?.adjust_row_count(table_id, -1);
+                }
+                TxnUndoAction::UndoDelete {
+                    table_id,
+                    tuple_id,
+                    prev_xmax,
+                    prev_cmax,
+                } => {
+                    let restored_bytes = self.buffer_pool.with_page_mut(tuple_id.page_id, |p| {
+                        if let Some(slice) = p.read_record_slice_mut(tuple_id.slot_id)? {
+                            RecordSchema::patch_xmax(slice, prev_xmax, prev_cmax)?;
+                            Ok(Some(slice.to_vec()))
+                        } else {
+                            Ok(None)
+                        }
+                    })?;
+
+                    if let (Some(wal), Some(bytes)) = (&self.wal, restored_bytes) {
+                        let lsn = wal.append(WalRecord {
+                            lsn: 0,
+                            prev_lsn: txn.last_lsn,
+                            txn_id: txn.txn_id,
+                            record_type: WalRecordType::Clr,
+                            table_id,
+                            page_id: tuple_id.page_id,
+                            slot_id: tuple_id.slot_id,
+                            redo_data: bytes,
+                            undo_data: Vec::new(),
+                            checksum: 0,
+                        })?;
+                        txn.last_lsn = lsn;
+                        let _ = self
+                            .buffer_pool
+                            .with_page_mut(tuple_id.page_id, |p| p.set_lsn(lsn));
+                    }
+                    self.write_catalog()?.adjust_row_count(table_id, 1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // SELECT & EXPLAIN (100% Shared-Lock Multi-Core Concurrent Execution!)
+    // -------------------------------------------------------------------------
+
+    fn exec_select(
+        &self,
+        select: &SelectStmt,
+        params: &[ScalarValue],
+        snapshot: &Snapshot,
+    ) -> DqlResult<QueryResult> {
+        let plan = {
+            let catalog = self.read_catalog()?;
+            let mut planner = QueryPlanner::with_params(&catalog, params);
+            planner.plan_select(select)?
+        };
+        self.exec_physical_plan(&plan, snapshot)
+    }
+
+    fn exec_physical_plan(
+        &self,
+        plan: &PhysicalPlan,
+        snapshot: &Snapshot,
+    ) -> DqlResult<QueryResult> {
+        let columns = plan.schema().to_vec();
+        let opts = ExecOptions {
+            batch_size: self.config.vector_batch_size,
+            work_mem: self.config.work_mem,
+        };
+        let ds = StorageDataSource {
+            inner: self,
+            snapshot,
+        };
+        let batches = execute_plan_with_options(plan, &ds, opts)?;
+        let rows = flatten_batches(&batches);
+        Ok(QueryResult::Rows { columns, rows })
+    }
+
+    fn exec_explain(
+        &self,
+        ex: &ExplainStmt,
+        params: &[ScalarValue],
+        snapshot: &Snapshot,
+    ) -> DqlResult<QueryResult> {
+        let Statement::Select(select) = ex.statement.as_ref() else {
+            return Err(dql_err!(
+                ErrorCode::Unsupported,
+                "engine::explain",
+                "EXPLAIN currently supports SELECT statements"
+            ));
+        };
+        let (plan, mut text) = {
+            let catalog = self.read_catalog()?;
+            let mut planner = QueryPlanner::with_params(&catalog, params);
+            let plan = planner.plan_select(select)?;
+            let text = planner.explain(&plan);
+            (plan, text)
+        };
+        if ex.analyze {
+            let start = Instant::now();
+            let opts = ExecOptions {
+                batch_size: self.config.vector_batch_size,
+                work_mem: self.config.work_mem,
+            };
+            let ds = StorageDataSource {
+                inner: self,
+                snapshot,
+            };
+            let batches = execute_plan_with_options(&plan, &ds, opts)?;
+            let elapsed = start.elapsed();
+            let actual_rows: usize = batches.iter().map(DataBatch::active_len).sum();
+            text.push_str(&format!(
+                "Execution Time: {:.3} ms (actual_rows={})\n",
+                elapsed.as_secs_f64() * 1000.0,
+                actual_rows
+            ));
+        }
+        Ok(QueryResult::Explain(text))
+    }
+
+    // -------------------------------------------------------------------------
+    // DDL: CREATE TABLE / DROP TABLE / ALTER TABLE / TRUNCATE / INDEX
+    // -------------------------------------------------------------------------
+
+    fn exec_create_table(&self, stmt: &CreateTableStmt) -> DqlResult<QueryResult> {
+        let (schema_name, table_name) = stmt.name.schema_and_name();
+        {
+            let cat = self.read_catalog()?;
+            if cat.lookup_table(&schema_name, &table_name).is_some() {
+                if stmt.if_not_exists {
+                    return Ok(QueryResult::Affected {
+                        command_tag: "CREATE TABLE".to_string(),
+                        rows_affected: 0,
+                    });
+                }
+                return Err(dql_err!(
+                    ErrorCode::DuplicateObject,
+                    "engine::create_table",
+                    "table {}.{} already exists",
+                    schema_name,
+                    table_name
+                ));
+            }
+        }
+
+        let mut columns: Vec<ColumnSchema> = stmt
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, def)| ColumnSchema {
+                column_id: i as u32 + 1,
+                name: def.name.clone(),
+                data_type: def.data_type.clone(),
+                nullable: def.nullable,
+                default_value: def.default_value.clone(),
+                ordinal_pos: i as u16 + 1,
+                is_primary_key: def.is_primary_key,
+                is_unique: def.is_unique,
+                check_expr: def.check_expr.clone(),
+            })
+            .collect();
+
+        let mut pk_col_names: Vec<String> = columns
+            .iter()
+            .filter(|c| c.is_primary_key)
+            .map(|c| c.name.clone())
+            .collect();
+        let mut unique_sets: Vec<Vec<String>> = columns
+            .iter()
+            .filter(|c| c.is_unique && !c.is_primary_key)
+            .map(|c| vec![c.name.clone()])
+            .collect();
+        let mut foreign_keys: Vec<ForeignKeySchema> = Vec::new();
+
+        {
+            let cat = self.read_catalog()?;
+            for constraint in &stmt.constraints {
+                match constraint {
+                    TableConstraint::PrimaryKey(cols) => {
+                        pk_col_names = cols.clone();
+                        for name in cols {
+                            if let Some(c) = columns
+                                .iter_mut()
+                                .find(|c| c.name.eq_ignore_ascii_case(name))
+                            {
+                                c.is_primary_key = true;
+                                c.nullable = false;
+                                if cols.len() == 1 {
+                                    c.is_unique = true;
+                                }
+                            }
+                        }
+                    }
+                    TableConstraint::Unique(cols) => {
+                        unique_sets.push(cols.clone());
+                    }
+                    TableConstraint::ForeignKey {
+                        columns: fk_cols,
+                        ref_table,
+                        ref_columns,
+                    } => {
+                        let (rs, rt) = ref_table.schema_and_name();
+                        let target = cat.lookup_table(&rs, &rt).ok_or_else(|| {
+                            dql_err!(
+                                ErrorCode::NotFound,
+                                "engine::create_table",
+                                "referenced table {}.{} not found",
+                                rs,
+                                rt
+                            )
+                        })?;
+                        let col_ids: Vec<u32> = fk_cols
+                            .iter()
+                            .map(|name| {
+                                columns
+                                    .iter()
+                                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                                    .map(|c| c.column_id)
+                                    .ok_or_else(|| {
+                                        dql_err!(
+                                            ErrorCode::NotFound,
+                                            "engine::create_table",
+                                            "foreign key column {} not found",
+                                            name
+                                        )
+                                    })
+                            })
+                            .collect::<DqlResult<Vec<_>>>()?;
+                        let ref_col_ids: Vec<u32> = if ref_columns.is_empty() {
+                            target.primary_key_columns.clone()
+                        } else {
+                            ref_columns
+                                .iter()
+                                .map(|name| {
+                                    target
+                                        .columns
+                                        .iter()
+                                        .find(|c| c.name.eq_ignore_ascii_case(name))
+                                        .map(|c| c.column_id)
+                                        .ok_or_else(|| {
+                                            dql_err!(
+                                                ErrorCode::NotFound,
+                                                "engine::create_table",
+                                                "referenced column {} not found",
+                                                name
+                                            )
+                                        })
+                                })
+                                .collect::<DqlResult<Vec<_>>>()?
+                        };
+                        foreign_keys.push(ForeignKeySchema {
+                            column_ids: col_ids,
+                            ref_table_id: target.table_id,
+                            ref_column_ids: ref_col_ids,
+                        });
+                    }
+                    TableConstraint::Check(expr) => {
+                        if let Some(first) = columns.first_mut()
+                            && first.check_expr.is_none()
+                        {
+                            first.check_expr = Some(expr.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let pk_col_ids: Vec<u32> = pk_col_names
+            .iter()
+            .filter_map(|name| {
+                columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .map(|c| c.column_id)
+            })
+            .collect();
+
+        let (table_id, created_index_names) = {
+            let mut cat = self.write_catalog()?;
+            let mut txn = cat.begin();
+            let table_id = txn.create_table_with_constraints(
+                &cat,
+                &schema_name,
+                &table_name,
+                columns,
+                pk_col_ids,
+                foreign_keys,
+            )?;
+
+            let mut created_index_names = Vec::new();
+            if !pk_col_names.is_empty() {
+                let pk_name = format!("{}_pkey", table_name.to_ascii_lowercase());
+                txn.create_index(&cat, &pk_name, table_id, &pk_col_names, true, true)?;
+                created_index_names.push(pk_name);
+            }
+            for (i, ucols) in unique_sets.iter().enumerate() {
+                let u_name = format!("{}_uniq_{}", table_name.to_ascii_lowercase(), i + 1);
+                txn.create_index(&cat, &u_name, table_id, ucols, true, false)?;
+                created_index_names.push(u_name);
+            }
+            cat.commit(txn)?;
+            (table_id, created_index_names)
+        };
+
+        self.fsm
+            .lock()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::fsm", "lock poisoned"))?
+            .insert(table_id, FreeSpaceMap::default());
+        {
+            let mut idxs = self
+                .indexes
+                .write()
+                .map_err(|_| dql_err!(ErrorCode::Internal, "engine::indexes", "lock poisoned"))?;
+            for name in created_index_names {
+                idxs.insert(
+                    name,
+                    Arc::new(ConcurrentBPlusTree::new(self.config.btree_order)?),
+                );
+            }
+        }
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+
+        Ok(QueryResult::Affected {
+            command_tag: "CREATE TABLE".to_string(),
+            rows_affected: 0,
+        })
+    }
+
+    fn exec_drop_table(&self, stmt: &DropTableStmt) -> DqlResult<QueryResult> {
+        let (schema_name, table_name) = stmt.name.schema_and_name();
+        let (table, index_names) = {
+            let cat = self.read_catalog()?;
+            let Some(table) = cat.lookup_table(&schema_name, &table_name).cloned() else {
+                if stmt.if_exists {
+                    return Ok(QueryResult::Affected {
+                        command_tag: "DROP TABLE".to_string(),
+                        rows_affected: 0,
+                    });
+                }
+                return Err(dql_err!(
+                    ErrorCode::NotFound,
+                    "engine::drop_table",
+                    "table {}.{} does not exist",
+                    schema_name,
+                    table_name
+                ));
+            };
+            let index_names: Vec<String> = cat
+                .indexes_for_table(table.table_id)
+                .into_iter()
+                .map(|i| i.name.clone())
+                .collect();
+            (table, index_names)
+        };
+        {
+            let mut cat = self.write_catalog()?;
+            let mut txn = cat.begin();
+            txn.drop_table(&schema_name, &table_name);
+            cat.commit(txn)?;
+        }
+        self.fsm
+            .lock()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::fsm", "lock poisoned"))?
+            .remove(&table.table_id);
+        {
+            let mut idxs = self
+                .indexes
+                .write()
+                .map_err(|_| dql_err!(ErrorCode::Internal, "engine::indexes", "lock poisoned"))?;
+            for iname in &index_names {
+                idxs.remove(iname);
+                if let Some(p) = self.index_file_path(iname) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+        Ok(QueryResult::Affected {
+            command_tag: "DROP TABLE".to_string(),
+            rows_affected: 0,
+        })
+    }
+
+    fn exec_alter_table(&self, stmt: &AlterTableStmt) -> DqlResult<QueryResult> {
+        let (schema_name, table_name) = stmt.name.schema_and_name();
+        {
+            let mut cat = self.write_catalog()?;
+            let mut txn = cat.begin();
+            txn.alter_table(&schema_name, &table_name, stmt.action.clone());
+            cat.commit(txn)?;
+        }
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+        Ok(QueryResult::Affected {
+            command_tag: "ALTER TABLE".to_string(),
+            rows_affected: 0,
+        })
+    }
+
+    fn exec_truncate_table(&self, stmt: &TruncateTableStmt) -> DqlResult<QueryResult> {
+        let (schema_name, table_name) = stmt.name.schema_and_name();
+        let (table_id, index_names) = {
+            let mut cat = self.write_catalog()?;
+            let table = cat
+                .lookup_table(&schema_name, &table_name)
+                .cloned()
+                .ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NotFound,
+                        "engine::truncate",
+                        "table {}.{} not found",
+                        schema_name,
+                        table_name
+                    )
+                })?;
+            cat.clear_table_pages(table.table_id);
+            let names: Vec<String> = cat
+                .indexes_for_table(table.table_id)
+                .into_iter()
+                .map(|i| i.name.clone())
+                .collect();
+            (table.table_id, names)
+        };
+        self.fsm
+            .lock()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::fsm", "lock poisoned"))?
+            .insert(table_id, FreeSpaceMap::default());
+        {
+            let mut idxs = self
+                .indexes
+                .write()
+                .map_err(|_| dql_err!(ErrorCode::Internal, "engine::indexes", "lock poisoned"))?;
+            for idx in index_names {
+                idxs.insert(
+                    idx,
+                    Arc::new(ConcurrentBPlusTree::new(self.config.btree_order)?),
+                );
+            }
+        }
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+        Ok(QueryResult::Affected {
+            command_tag: "TRUNCATE TABLE".to_string(),
+            rows_affected: 0,
+        })
+    }
+
+    fn exec_create_index(&self, stmt: &CreateIndexStmt, snap: &Snapshot) -> DqlResult<QueryResult> {
+        let lower_name = stmt.name.to_ascii_lowercase();
+        let (schema_name, table_name) = stmt.table.schema_and_name();
+        let (table, idx_schema) = {
+            let mut cat = self.write_catalog()?;
+            if cat.lookup_index(&lower_name).is_some() {
+                if stmt.if_not_exists {
+                    return Ok(QueryResult::Affected {
+                        command_tag: "CREATE INDEX".to_string(),
+                        rows_affected: 0,
+                    });
+                }
+                return Err(dql_err!(
+                    ErrorCode::DuplicateObject,
+                    "engine::create_index",
+                    "index '{}' already exists",
+                    stmt.name
+                ));
+            }
+            let table = cat
+                .lookup_table(&schema_name, &table_name)
+                .cloned()
+                .ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NotFound,
+                        "engine::create_index",
+                        "table {}.{} not found",
+                        schema_name,
+                        table_name
+                    )
+                })?;
+            let mut txn = cat.begin();
+            txn.create_index(
+                &cat,
+                &lower_name,
+                table.table_id,
+                &stmt.columns,
+                stmt.is_unique,
+                false,
+            )?;
+            cat.commit(txn)?;
+            let idx_schema = cat.lookup_index(&lower_name).unwrap().clone();
+            (table, idx_schema)
+        };
+
+        if let Err(err) = self.build_btree_index(&table, &idx_schema, snap) {
+            let mut cat = self.write_catalog()?;
+            let mut rb = cat.begin();
+            rb.drop_index(&lower_name);
+            let _ = cat.commit(rb);
+            return Err(err);
+        }
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+        Ok(QueryResult::Affected {
+            command_tag: "CREATE INDEX".to_string(),
+            rows_affected: 0,
+        })
+    }
+
+    fn exec_drop_index(&self, stmt: &DropIndexStmt) -> DqlResult<QueryResult> {
+        let lower_name = stmt.name.to_ascii_lowercase();
+        {
+            let mut cat = self.write_catalog()?;
+            if cat.lookup_index(&lower_name).is_none() {
+                if stmt.if_exists {
+                    return Ok(QueryResult::Affected {
+                        command_tag: "DROP INDEX".to_string(),
+                        rows_affected: 0,
+                    });
+                }
+                return Err(dql_err!(
+                    ErrorCode::NotFound,
+                    "engine::drop_index",
+                    "index '{}' not found",
+                    stmt.name
+                ));
+            }
+            let mut txn = cat.begin();
+            txn.drop_index(&lower_name);
+            cat.commit(txn)?;
+        }
+        self.indexes
+            .write()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::indexes", "lock poisoned"))?
+            .remove(&lower_name);
+        if let Some(p) = self.index_file_path(&lower_name) {
+            let _ = std::fs::remove_file(p);
+        }
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+        Ok(QueryResult::Affected {
+            command_tag: "DROP INDEX".to_string(),
+            rows_affected: 0,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // DML: INSERT / UPDATE / DELETE (with O(log N) B+Tree Fast-Path for UPDATE/DELETE & FK!)
+    // -------------------------------------------------------------------------
+
+    fn exec_insert(
+        &self,
+        stmt: &InsertStmt,
+        params: &[ScalarValue],
+        txn: &mut ActiveTransaction,
+    ) -> DqlResult<QueryResult> {
+        let (schema_name, table_name) = stmt.table.schema_and_name();
+        let (table, table_indexes) = {
+            let cat = self.read_catalog()?;
+            let table = cat
+                .lookup_table(&schema_name, &table_name)
+                .cloned()
+                .ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NotFound,
+                        "engine::insert",
+                        "table {}.{} not found",
+                        schema_name,
+                        table_name
+                    )
+                })?;
+            let idxs: Vec<crate::catalog::IndexSchema> = cat
+                .indexes_for_table(table.table_id)
+                .into_iter()
+                .cloned()
+                .collect();
+            (table, idxs)
+        };
+
+        let raw_rows: Vec<Row> = match &stmt.source {
+            InsertSource::Values(expr_rows) => {
+                let cat = self.read_catalog()?;
+                let mut planner = QueryPlanner::with_params(&cat, params);
+                let dummy = DataBatch {
+                    columns: Vec::new(),
+                    num_rows: 1,
+                    selection: None,
+                };
+                let mut rows = Vec::with_capacity(expr_rows.len());
+                for erow in expr_rows {
+                    let mut vals = Vec::with_capacity(erow.len());
+                    for e in erow {
+                        let bound = planner.bind_expr(e, &[])?;
+                        vals.push(eval_scalar_expr(
+                            &bound.expr,
+                            &dummy,
+                            0,
+                            &EmptyDataSource,
+                            1,
+                        )?);
+                    }
+                    rows.push(vals);
+                }
+                rows
+            }
+            InsertSource::Select(sel) => {
+                let snap = txn.snapshot.clone();
+                self.exec_select(sel, params, &snap)?.into_rows()?
+            }
+        };
+
+        let col_mapping: Vec<usize> = if stmt.columns.is_empty() {
+            (0..table.columns.len()).collect()
+        } else {
+            stmt.columns
+                .iter()
+                .map(|cname| {
+                    table.column_index(cname).ok_or_else(|| {
+                        dql_err!(
+                            ErrorCode::NotFound,
+                            "engine::insert",
+                            "unknown column '{}' on table {}",
+                            cname,
+                            table.name
+                        )
+                    })
+                })
+                .collect::<DqlResult<Vec<_>>>()?
+        };
+
+        let mut inserted_count = 0u64;
+        let mut returning_rows: Vec<Row> = Vec::new();
+        let rec_schema = RecordSchema::new(table.columns.clone());
+        let mut encode_buf = Vec::with_capacity(128);
+
+        for raw in raw_rows {
+            if raw.len() != col_mapping.len() {
+                return Err(dql_err!(
+                    ErrorCode::SchemaError,
+                    "engine::insert",
+                    "expected {} values, got {}",
+                    col_mapping.len(),
+                    raw.len()
+                ));
+            }
+            let mut full_row = vec![ScalarValue::Null; table.columns.len()];
+            let mut provided = vec![false; table.columns.len()];
+            for (val, &target_idx) in raw.into_iter().zip(&col_mapping) {
+                full_row[target_idx] = val.cast_to(&table.columns[target_idx].data_type)?;
+                provided[target_idx] = true;
+            }
+            for (idx, col) in table.columns.iter().enumerate() {
+                if !provided[idx]
+                    && let Some(def_expr) = &col.default_value
+                {
+                    let cat = self.read_catalog()?;
+                    let mut planner = QueryPlanner::with_params(&cat, params);
+                    let bound = planner.bind_expr(def_expr, &[])?;
+                    let dummy = DataBatch {
+                        columns: Vec::new(),
+                        num_rows: 1,
+                        selection: None,
+                    };
+                    let val = eval_scalar_expr(&bound.expr, &dummy, 0, &EmptyDataSource, 1)?;
+                    full_row[idx] = val.cast_to(&col.data_type)?;
+                }
+            }
+
+            match self.validate_row_constraints(&table, &table_indexes, &full_row, txn) {
+                Ok(()) => {}
+                Err(err)
+                    if err.error_code == ErrorCode::ConstraintViolation
+                        && matches!(stmt.on_conflict, Some(OnConflictAction::DoNothing)) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+
+            let version = RecordVersion::new(txn.txn_id, txn.cmd_id, full_row.clone());
+            rec_schema.encode_into(&version, &mut encode_buf)?;
+
+            let tuple_id = self.insert_encoded_tuple(table.table_id, &encode_buf, txn)?;
+            self.insert_into_table_indexes(&table, &table_indexes, &full_row, tuple_id)?;
+
+            txn.undo_log.push(TxnUndoAction::UndoInsert {
+                table_id: table.table_id,
+                tuple_id,
+            });
+            inserted_count += 1;
+
+            if !stmt.returning.is_empty() {
+                returning_rows.push(full_row);
+            }
+        }
+
+        if inserted_count > 0 {
+            self.write_catalog()?
+                .adjust_row_count(table.table_id, inserted_count as i64);
+        }
+
+        if !stmt.returning.is_empty() {
+            return self.eval_returning(&table, &stmt.returning, returning_rows, params);
+        }
+
+        Ok(QueryResult::Affected {
+            command_tag: "INSERT".to_string(),
+            rows_affected: inserted_count,
+        })
+    }
+
+    fn exec_update(
+        &self,
+        stmt: &UpdateStmt,
+        params: &[ScalarValue],
+        txn: &mut ActiveTransaction,
+    ) -> DqlResult<QueryResult> {
+        let (schema_name, table_name) = stmt.table.schema_and_name();
+        let (table, table_indexes) = {
+            let cat = self.read_catalog()?;
+            let table = cat
+                .lookup_table(&schema_name, &table_name)
+                .cloned()
+                .ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NotFound,
+                        "engine::update",
+                        "table {}.{} not found",
+                        schema_name,
+                        table_name
+                    )
+                })?;
+            let idxs: Vec<crate::catalog::IndexSchema> = cat
+                .indexes_for_table(table.table_id)
+                .into_iter()
+                .cloned()
+                .collect();
+            (table, idxs)
+        };
+        let alias = stmt.alias.clone().unwrap_or_else(|| table.name.clone());
+        let row_schema: Vec<OutputColumn> = table
+            .columns
+            .iter()
+            .map(|c| OutputColumn {
+                table_alias: Some(alias.clone()),
+                name: c.name.clone(),
+                data_type: c.data_type.clone(),
+                nullable: c.nullable,
+            })
+            .collect();
+
+        let (bound_where, bound_assigns) = {
+            let cat = self.read_catalog()?;
+            let mut planner = QueryPlanner::with_params(&cat, params);
+            let bound_where = stmt
+                .where_clause
+                .as_ref()
+                .map(|w| planner.bind_expr(&w.predicate, &row_schema))
+                .transpose()?;
+            let mut bound_assigns = Vec::with_capacity(stmt.assignments.len());
+            for a in &stmt.assignments {
+                let col_idx = table.column_index(&a.column).ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NotFound,
+                        "engine::update",
+                        "unknown column '{}'",
+                        a.column
+                    )
+                })?;
+                let expr = planner.bind_expr(&a.value, &row_schema)?;
+                bound_assigns.push((col_idx, expr));
+            }
+            (bound_where, bound_assigns)
+        };
+
+        let mut snap = txn.snapshot.clone();
+        snap.current_cmd = txn.cmd_id;
+        let matching = self.scan_matching_tuples(
+            &table,
+            &table_indexes,
+            &row_schema,
+            bound_where.as_ref(),
+            &snap,
+        )?;
+
+        let rec_schema = RecordSchema::new(table.columns.clone());
+        let mut encode_buf = Vec::with_capacity(128);
+        let mut updated = 0u64;
+        let mut returning_rows = Vec::new();
+
+        for (old_tid, old_row) in matching {
+            self.write_tx_mgr()?.lock_tuple(txn, old_tid)?;
+
+            let batch = DataBatch::from_rows(&row_schema, std::slice::from_ref(&old_row));
+            let mut new_row = old_row.clone();
+            for (col_idx, expr) in &bound_assigns {
+                let val = eval_scalar_expr(&expr.expr, &batch, 0, &EmptyDataSource, 1)?;
+                new_row[*col_idx] = val.cast_to(&table.columns[*col_idx].data_type)?;
+            }
+
+            self.mark_tuple_deleted(table.table_id, old_tid, txn)?;
+
+            let mut check_txn = txn.clone();
+            check_txn.cmd_id = txn.cmd_id + 1;
+            self.validate_row_constraints(&table, &table_indexes, &new_row, &check_txn)?;
+
+            let version = RecordVersion::new(txn.txn_id, txn.cmd_id, new_row.clone());
+            rec_schema.encode_into(&version, &mut encode_buf)?;
+            let new_tid = self.insert_encoded_tuple(table.table_id, &encode_buf, txn)?;
+
+            self.insert_into_table_indexes(&table, &table_indexes, &new_row, new_tid)?;
+            txn.undo_log.push(TxnUndoAction::UndoInsert {
+                table_id: table.table_id,
+                tuple_id: new_tid,
+            });
+            updated += 1;
+
+            if !stmt.returning.is_empty() {
+                returning_rows.push(new_row);
+            }
+        }
+
+        if !stmt.returning.is_empty() {
+            return self.eval_returning(&table, &stmt.returning, returning_rows, params);
+        }
+
+        Ok(QueryResult::Affected {
+            command_tag: "UPDATE".to_string(),
+            rows_affected: updated,
+        })
+    }
+
+    fn exec_delete(
+        &self,
+        stmt: &DeleteStmt,
+        params: &[ScalarValue],
+        txn: &mut ActiveTransaction,
+    ) -> DqlResult<QueryResult> {
+        let (schema_name, table_name) = stmt.table.schema_and_name();
+        let (table, table_indexes) = {
+            let cat = self.read_catalog()?;
+            let table = cat
+                .lookup_table(&schema_name, &table_name)
+                .cloned()
+                .ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NotFound,
+                        "engine::delete",
+                        "table {}.{} not found",
+                        schema_name,
+                        table_name
+                    )
+                })?;
+            let idxs: Vec<crate::catalog::IndexSchema> = cat
+                .indexes_for_table(table.table_id)
+                .into_iter()
+                .cloned()
+                .collect();
+            (table, idxs)
+        };
+        let alias = stmt.alias.clone().unwrap_or_else(|| table.name.clone());
+        let row_schema: Vec<OutputColumn> = table
+            .columns
+            .iter()
+            .map(|c| OutputColumn {
+                table_alias: Some(alias.clone()),
+                name: c.name.clone(),
+                data_type: c.data_type.clone(),
+                nullable: c.nullable,
+            })
+            .collect();
+
+        let bound_where = {
+            let cat = self.read_catalog()?;
+            let mut planner = QueryPlanner::with_params(&cat, params);
+            stmt.where_clause
+                .as_ref()
+                .map(|w| planner.bind_expr(&w.predicate, &row_schema))
+                .transpose()?
+        };
+
+        let mut snap = txn.snapshot.clone();
+        snap.current_cmd = txn.cmd_id;
+        let matching = self.scan_matching_tuples(
+            &table,
+            &table_indexes,
+            &row_schema,
+            bound_where.as_ref(),
+            &snap,
+        )?;
+
+        let mut deleted = 0u64;
+        let mut returning_rows = Vec::new();
+
+        for (tid, row) in matching {
+            self.write_tx_mgr()?.lock_tuple(txn, tid)?;
+            self.mark_tuple_deleted(table.table_id, tid, txn)?;
+            deleted += 1;
+            if !stmt.returning.is_empty() {
+                returning_rows.push(row);
+            }
+        }
+
+        if deleted > 0 {
+            self.write_catalog()?
+                .adjust_row_count(table.table_id, -(deleted as i64));
+        }
+
+        if !stmt.returning.is_empty() {
+            return self.eval_returning(&table, &stmt.returning, returning_rows, params);
+        }
+
+        Ok(QueryResult::Affected {
+            command_tag: "DELETE".to_string(),
+            rows_affected: deleted,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // ANALYZE & VACUUM
+    // -------------------------------------------------------------------------
+
+    fn exec_analyze(&self, stmt: &AnalyzeStmt, snap: &Snapshot) -> DqlResult<QueryResult> {
+        let targets: Vec<TableSchema> = {
+            let cat = self.read_catalog()?;
+            if let Some(obj) = &stmt.table {
+                let (s, t) = obj.schema_and_name();
+                vec![cat.lookup_table(&s, &t).cloned().ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NotFound,
+                        "engine::analyze",
+                        "table {}.{} not found",
+                        s,
+                        t
+                    )
+                })?]
+            } else {
+                cat.user_tables().cloned().collect()
+            }
+        };
+
+        for table in targets {
+            let rec_schema = RecordSchema::new(table.columns.clone());
+            let mut live_rows = 0u64;
+            let mut dead_rows = 0u64;
+            let mut col_sets: Vec<FxHashSet<SqlKey>> = (0..table.columns.len())
+                .map(|_| FxHashSet::default())
+                .collect();
+            let mut null_counts = vec![0u64; table.columns.len()];
+            let mut mins: Vec<Option<ScalarValue>> = vec![None; table.columns.len()];
+            let mut maxs: Vec<Option<ScalarValue>> = vec![None; table.columns.len()];
+
+            let tx_mgr = self.read_tx_mgr()?;
+            for &pid in &table.pages {
+                self.buffer_pool.with_page(pid, |page| {
+                    for slot in 0..page.slot_count() {
+                        if let Some(raw) = page.read_record_slice(slot)? {
+                            let hdr = RecordSchema::decode_header(raw)?;
+                            if tx_mgr.is_visible(hdr, snap) {
+                                live_rows += 1;
+                                let ver = rec_schema.decode(raw)?;
+                                for (i, val) in ver.values.into_iter().enumerate() {
+                                    if val.is_null() {
+                                        null_counts[i] += 1;
+                                    } else {
+                                        col_sets[i].insert(val.to_key());
+                                        if mins[i].as_ref().is_none_or(|m| {
+                                            val.compare(m).ok() == Some(std::cmp::Ordering::Less)
+                                        }) {
+                                            mins[i] = Some(val.clone());
+                                        }
+                                        if maxs[i].as_ref().is_none_or(|m| {
+                                            val.compare(m).ok() == Some(std::cmp::Ordering::Greater)
+                                        }) {
+                                            maxs[i] = Some(val);
+                                        }
+                                    }
+                                }
+                            } else {
+                                dead_rows += 1;
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            drop(tx_mgr);
+
+            let column_stats = (0..table.columns.len())
+                .map(|i| ColumnStats {
+                    ndv: col_sets[i].len() as u64,
+                    null_count: null_counts[i],
+                    min_value: mins[i].clone(),
+                    max_value: maxs[i].clone(),
+                })
+                .collect();
+
+            self.write_catalog()?.update_table_stats(
+                table.table_id,
+                TableStats {
+                    live_rows,
+                    dead_rows,
+                    page_count: table.pages.len() as u64,
+                    column_stats,
+                },
+            );
+        }
+
+        self.bump_catalog_version();
+        self.persist_catalog()?;
+        Ok(QueryResult::Affected {
+            command_tag: "ANALYZE".to_string(),
+            rows_affected: 0,
+        })
+    }
+
+    fn exec_vacuum(&self, stmt: &VacuumStmt) -> DqlResult<QueryResult> {
+        let horizon = self.read_tx_mgr()?.vacuum_horizon();
+        let targets: Vec<TableSchema> = {
+            let cat = self.read_catalog()?;
+            if let Some(obj) = &stmt.table {
+                let (s, t) = obj.schema_and_name();
+                vec![cat.lookup_table(&s, &t).cloned().ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NotFound,
+                        "engine::vacuum",
+                        "table {}.{} not found",
+                        s,
+                        t
+                    )
+                })?]
+            } else {
+                cat.user_tables().cloned().collect()
+            }
+        };
+
+        let mut reclaimed = 0u64;
+        for table in targets {
+            let rec_schema = RecordSchema::new(table.columns.clone());
+            for &pid in &table.pages {
+                let mut dead_slots: Vec<(u16, Row)> = Vec::new();
+                let mut all_visible = true;
+
+                {
+                    let tx_mgr = self.read_tx_mgr()?;
+                    self.buffer_pool.with_page(pid, |page| {
+                        for slot in 0..page.slot_count() {
+                            if let Some(raw) = page.read_record_slice(slot)? {
+                                let hdr = RecordSchema::decode_header(raw)?;
+                                if tx_mgr.is_dead_for_vacuum(hdr, horizon) {
+                                    let row = rec_schema.decode(raw)?.values;
+                                    dead_slots.push((slot, row));
+                                } else if hdr.xmin >= horizon || hdr.xmax != 0 {
+                                    all_visible = false;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+
+                if !dead_slots.is_empty() {
+                    for (slot, row) in &dead_slots {
+                        self.remove_from_table_indexes(
+                            &table,
+                            row,
+                            TupleId {
+                                page_id: pid,
+                                slot_id: *slot,
+                            },
+                        )?;
+                    }
+                    let new_free = self.buffer_pool.with_page_mut(pid, |page| {
+                        for (slot, _) in &dead_slots {
+                            page.delete_record(*slot)?;
+                        }
+                        page.compact()?;
+                        page.free_space()
+                    })?;
+                    self.fsm
+                        .lock()
+                        .map_err(|_| dql_err!(ErrorCode::Internal, "engine::fsm", "lock poisoned"))?
+                        .entry(table.table_id)
+                        .or_default()
+                        .update(pid, new_free);
+                    reclaimed += dead_slots.len() as u64;
+                }
+
+                let mut vm = self
+                    .vm
+                    .write()
+                    .map_err(|_| dql_err!(ErrorCode::Internal, "engine::vm", "lock poisoned"))?;
+                if all_visible {
+                    vm.mark_all_visible(pid);
+                } else {
+                    vm.clear(pid);
+                }
+            }
+        }
+
+        Ok(QueryResult::Affected {
+            command_tag: "VACUUM".to_string(),
+            rows_affected: reclaimed,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Storage & Index Helpers
+    // -------------------------------------------------------------------------
+
+    fn insert_encoded_tuple(
+        &self,
+        table_id: u32,
+        encoded: &[u8],
+        txn: &mut ActiveTransaction,
+    ) -> DqlResult<TupleId> {
+        let required = encoded.len() + crate::storage::SLOT_SIZE;
+        let candidate_page = self
+            .fsm
+            .lock()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::fsm", "lock poisoned"))?
+            .entry(table_id)
+            .or_default()
+            .find_page_with_space(required);
+
+        let page_id = if let Some(pid) = candidate_page {
+            pid
+        } else {
+            let new_pid = self.buffer_pool.allocate_page_id();
+            let mut page = SlottedPage::new(
+                new_pid,
+                PageType::Data,
+                table_id,
+                self.config.page_size as usize,
+            )?;
+            if let Some(wal) = &self.wal {
+                let lsn = wal.append(WalRecord {
+                    lsn: 0,
+                    prev_lsn: txn.last_lsn,
+                    txn_id: txn.txn_id,
+                    record_type: WalRecordType::PageInit,
+                    table_id,
+                    page_id: new_pid,
+                    slot_id: 0,
+                    redo_data: Vec::new(),
+                    undo_data: Vec::new(),
+                    checksum: 0,
+                })?;
+                txn.last_lsn = lsn;
+                page.set_lsn(lsn)?;
+            }
+            self.buffer_pool.insert_page(page)?;
+            self.write_catalog()?.register_table_page(table_id, new_pid);
+            new_pid
+        };
+
+        let (slot_id, free_after) = self.buffer_pool.with_page_mut(page_id, |page| {
+            let slot = page.insert_record(encoded)?;
+            let free = page.free_space()?;
+            Ok((slot, free))
+        })?;
+
+        if let Some(wal) = &self.wal {
+            let lsn = wal.append(WalRecord {
+                lsn: 0,
+                prev_lsn: txn.last_lsn,
+                txn_id: txn.txn_id,
+                record_type: WalRecordType::Insert,
+                table_id,
+                page_id,
+                slot_id,
+                redo_data: encoded.to_vec(),
+                undo_data: Vec::new(),
+                checksum: 0,
+            })?;
+            txn.last_lsn = lsn;
+            self.buffer_pool
+                .with_page_mut(page_id, |page| page.set_lsn(lsn))?;
+        }
+
+        self.fsm
+            .lock()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::fsm", "lock poisoned"))?
+            .entry(table_id)
+            .or_default()
+            .update(page_id, free_after);
+        self.vm
+            .write()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::vm", "lock poisoned"))?
+            .clear(page_id);
+        Ok(TupleId { page_id, slot_id })
+    }
+
+    fn mark_tuple_deleted(
+        &self,
+        table_id: u32,
+        tid: TupleId,
+        txn: &mut ActiveTransaction,
+    ) -> DqlResult<()> {
+        let (before_bytes, after_bytes, prev_xmax, prev_cmax) =
+            self.buffer_pool.with_page_mut(tid.page_id, |page| {
+                let slice = page.read_record_slice_mut(tid.slot_id)?.ok_or_else(|| {
+                    dql_err!(
+                        ErrorCode::NotFound,
+                        "engine::delete_tuple",
+                        "tuple ({},{}) missing",
+                        tid.page_id,
+                        tid.slot_id
+                    )
+                })?;
+                let hdr = RecordSchema::decode_header(slice)?;
+                let before = slice.to_vec();
+                RecordSchema::patch_xmax(slice, txn.txn_id, txn.cmd_id)?;
+                let after = slice.to_vec();
+                Ok((before, after, hdr.xmax, hdr.cmax))
+            })?;
+
+        if let Some(wal) = &self.wal {
+            let lsn = wal.append(WalRecord {
+                lsn: 0,
+                prev_lsn: txn.last_lsn,
+                txn_id: txn.txn_id,
+                record_type: WalRecordType::Delete,
+                table_id,
+                page_id: tid.page_id,
+                slot_id: tid.slot_id,
+                redo_data: after_bytes,
+                undo_data: before_bytes,
+                checksum: 0,
+            })?;
+            txn.last_lsn = lsn;
+            self.buffer_pool
+                .with_page_mut(tid.page_id, |page| page.set_lsn(lsn))?;
+        }
+
+        self.vm
+            .write()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "engine::vm", "lock poisoned"))?
+            .clear(tid.page_id);
+        txn.undo_log.push(TxnUndoAction::UndoDelete {
+            table_id,
+            tuple_id: tid,
+            prev_xmax,
+            prev_cmax,
+        });
+        Ok(())
+    }
+
+    fn validate_row_constraints(
+        &self,
+        table: &TableSchema,
+        table_indexes: &[crate::catalog::IndexSchema],
+        row: &Row,
+        txn: &ActiveTransaction,
+    ) -> DqlResult<()> {
+        let has_check = table.columns.iter().any(|c| c.check_expr.is_some());
+        let row_schema: Vec<OutputColumn> = if has_check {
+            table
+                .columns
+                .iter()
+                .map(|c| OutputColumn {
+                    table_alias: Some(table.name.clone()),
+                    name: c.name.clone(),
+                    data_type: c.data_type.clone(),
+                    nullable: c.nullable,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for (i, col) in table.columns.iter().enumerate() {
+            if !col.nullable && row[i].is_null() {
+                return Err(dql_err!(
+                    ErrorCode::ConstraintViolation,
+                    "constraint::not_null",
+                    "NULL value in column '{}' violates NOT NULL constraint",
+                    col.name
+                ));
+            }
+            if let Some(check) = &col.check_expr {
+                let cat = self.read_catalog()?;
+                let mut planner = QueryPlanner::new(&cat);
+                let bound = planner.bind_expr(check, &row_schema)?;
+                let batch = DataBatch::from_rows(&row_schema, std::slice::from_ref(row));
+                let res = eval_scalar_expr(&bound.expr, &batch, 0, &EmptyDataSource, 1)?;
+                if matches!(res, ScalarValue::Bool(false)) {
+                    return Err(dql_err!(
+                        ErrorCode::ConstraintViolation,
+                        "constraint::check",
+                        "row violates CHECK constraint on column '{}'",
+                        col.name
+                    ));
+                }
+            }
+        }
+
+        // PRIMARY KEY & UNIQUE constraints via O(log N) B+Tree lookup + lazy MVCC snapshot.
+        let mut lazy_snap: Option<Snapshot> = None;
+
+        for idx in table_indexes {
+            if !idx.is_unique {
+                continue;
+            }
+            let key = extract_index_key(table, &idx.column_ids, row);
+            if !idx.is_primary && key.has_null() {
+                continue;
+            }
+            let existing_tids: Vec<TupleId> = match self.get_index(&idx.name) {
+                Some(tree) => tree.read_with(|t| t.lookup_slice(&key).unwrap_or(&[]).to_vec())?,
+                None => continue,
+            };
+            if existing_tids.is_empty() {
+                continue;
+            }
+
+            let tx_mgr = self.read_tx_mgr()?;
+            let check_snap = lazy_snap.get_or_insert_with(|| {
+                let mut s = tx_mgr.take_snapshot(txn.txn_id, txn.cmd_id + 1);
+                s.current_txn = txn.txn_id;
+                s
+            });
+
+            for tid in existing_tids {
+                let visible = self
+                    .buffer_pool
+                    .with_page(tid.page_id, |p| {
+                        if let Some(raw) = p.read_record_slice(tid.slot_id)? {
+                            let hdr = RecordSchema::decode_header(raw)?;
+                            Ok(tx_mgr.is_visible(hdr, check_snap))
+                        } else {
+                            Ok(false)
+                        }
+                    })?
+                    .unwrap_or(false);
+                if visible {
+                    return Err(dql_err!(
+                        ErrorCode::ConstraintViolation,
+                        "constraint::unique",
+                        "duplicate key value violates unique constraint '{}'",
+                        idx.name
+                    ));
+                }
+            }
+        }
+
+        // FOREIGN KEY constraints (O(log N) B+Tree fast-path when referenced columns are indexed!)
+        if !table.foreign_keys.is_empty() {
+            let tx_mgr = self.read_tx_mgr()?;
+            let check_snap = lazy_snap.unwrap_or_else(|| {
+                let mut s = tx_mgr.take_snapshot(txn.txn_id, txn.cmd_id + 1);
+                s.current_txn = txn.txn_id;
+                s
+            });
+
+            for fk in &table.foreign_keys {
+                let fk_key = extract_index_key(table, &fk.column_ids, row);
+                if fk_key.has_null() {
+                    continue;
+                }
+                let (ref_table_opt, matching_idx_name) = {
+                    let cat = self.read_catalog()?;
+                    let rt = cat.lookup_table_by_id(fk.ref_table_id).cloned();
+                    let idx_name = rt.as_ref().and_then(|t| {
+                        cat.indexes_for_table(t.table_id)
+                            .into_iter()
+                            .find(|i| i.column_ids == fk.ref_column_ids)
+                            .map(|i| i.name.clone())
+                    });
+                    (rt, idx_name)
+                };
+                if let Some(ref_table) = ref_table_opt {
+                    let mut found = false;
+                    if let Some(iname) = matching_idx_name {
+                        if let Some(tree) = self.get_index(&iname) {
+                            let tids = tree
+                                .read_with(|t| t.lookup_slice(&fk_key).unwrap_or(&[]).to_vec())?;
+                            for tid in tids {
+                                let vis = self
+                                    .buffer_pool
+                                    .with_page(tid.page_id, |page| {
+                                        if let Some(raw) = page.read_record_slice(tid.slot_id)? {
+                                            let hdr = RecordSchema::decode_header(raw)?;
+                                            Ok(tx_mgr.is_visible(hdr, &check_snap))
+                                        } else {
+                                            Ok(false)
+                                        }
+                                    })?
+                                    .unwrap_or(false);
+                                if vis {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let ref_rec_schema = RecordSchema::new(ref_table.columns.clone());
+                        let ref_ords: Vec<usize> = fk
+                            .ref_column_ids
+                            .iter()
+                            .filter_map(|&cid| ref_table.column_by_id(cid).map(|(o, _)| o))
+                            .collect();
+                        for &pid in &ref_table.pages {
+                            if let Some(hit) = self.buffer_pool.with_page(pid, |page| {
+                                for slot in 0..page.slot_count() {
+                                    if let Some(raw) = page.read_record_slice(slot)? {
+                                        let hdr = RecordSchema::decode_header(raw)?;
+                                        if tx_mgr.is_visible(hdr, &check_snap) {
+                                            let vals =
+                                                ref_rec_schema.decode_projected(raw, &ref_ords)?;
+                                            let cand = CompositeKey(
+                                                vals.iter().map(ScalarValue::to_key).collect(),
+                                            );
+                                            if cand == fk_key {
+                                                return Ok(true);
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(false)
+                            })? && hit
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !found {
+                        return Err(dql_err!(
+                            ErrorCode::ConstraintViolation,
+                            "constraint::foreign_key",
+                            "foreign key violation referencing table '{}'",
+                            ref_table.name
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn insert_into_table_indexes(
+        &self,
+        table: &TableSchema,
+        table_indexes: &[crate::catalog::IndexSchema],
+        row: &Row,
+        tid: TupleId,
+    ) -> DqlResult<()> {
+        for idx in table_indexes {
+            let key = extract_index_key(table, &idx.column_ids, row);
+            let tree = if let Some(existing) = self.get_index(&idx.name) {
+                existing
+            } else {
+                let created = Arc::new(ConcurrentBPlusTree::new(self.config.btree_order)?);
+                self.indexes
+                    .write()
+                    .map_err(|_| dql_err!(ErrorCode::Internal, "engine::indexes", "lock poisoned"))?
+                    .insert(idx.name.clone(), Arc::clone(&created));
+                created
+            };
+            tree.write_with(|t| t.insert(key, tid))?;
+        }
+        Ok(())
+    }
+
+    fn remove_from_table_indexes(
+        &self,
+        table: &TableSchema,
+        row: &Row,
+        tid: TupleId,
+    ) -> DqlResult<()> {
+        let index_list: Vec<(String, Vec<u32>)> = self
+            .read_catalog()?
+            .indexes_for_table(table.table_id)
+            .into_iter()
+            .map(|i| (i.name.clone(), i.column_ids.clone()))
+            .collect();
+        for (iname, cids) in index_list {
+            let key = extract_index_key(table, &cids, row);
+            if let Some(tree) = self.get_index(&iname) {
+                tree.write_with(|t| {
+                    t.delete(&key, Some(&tid));
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// O(log N) B+Tree fast-path for `UPDATE`/`DELETE WHERE indexed_col = literal`, falling back to
+    /// sequential scan when no equality index matches.
+    fn scan_matching_tuples(
+        &self,
+        table: &TableSchema,
+        table_indexes: &[crate::catalog::IndexSchema],
+        row_schema: &[OutputColumn],
+        predicate: Option<&TypedExpr>,
+        snap: &Snapshot,
+    ) -> DqlResult<Vec<(TupleId, Row)>> {
+        let rec_schema = RecordSchema::new(table.columns.clone());
+        let tx_mgr = self.read_tx_mgr()?;
+        let mut results = Vec::new();
+
+        // Try O(log N) B+Tree lookup if predicate contains an indexed equality conjunct!
+        if let Some(pred) = predicate
+            && let Some(candidate_tids) =
+                self.try_dml_index_lookup(table, table_indexes, &pred.expr)
+        {
+            let mut seen: FxHashSet<TupleId> = FxHashSet::default();
+            for tid in candidate_tids {
+                if !seen.insert(tid) {
+                    continue;
+                }
+                let row_opt = self
+                    .buffer_pool
+                    .with_page(tid.page_id, |page| {
+                        let Some(raw) = page.read_record_slice(tid.slot_id)? else {
+                            return Ok(None);
+                        };
+                        let hdr = RecordSchema::decode_header(raw)?;
+                        if !tx_mgr.is_visible(hdr, snap) {
+                            return Ok(None);
+                        }
+                        Ok(Some(rec_schema.decode(raw)?.values))
+                    })?
+                    .flatten();
+                if let Some(row) = row_opt {
+                    let batch = DataBatch::from_rows(row_schema, std::slice::from_ref(&row));
+                    if eval_bool(&batch, &pred.expr, 0, &EmptyDataSource, 1)? {
+                        results.push((tid, row));
+                    }
+                }
+            }
+            return Ok(results);
+        }
+
+        // Sequential fallback
+        for &pid in &table.pages {
+            if let Some(page_rows) = self.buffer_pool.with_page(pid, |page| {
+                let mut local = Vec::new();
+                for slot in 0..page.slot_count() {
+                    if let Some(raw) = page.read_record_slice(slot)? {
+                        let hdr = RecordSchema::decode_header(raw)?;
+                        if tx_mgr.is_visible(hdr, snap) {
+                            let ver = rec_schema.decode(raw)?;
+                            local.push((
+                                TupleId {
+                                    page_id: pid,
+                                    slot_id: slot,
+                                },
+                                ver.values,
+                            ));
+                        }
+                    }
+                }
+                Ok(local)
+            })? {
+                for (tid, row) in page_rows {
+                    if let Some(pred) = predicate {
+                        let batch = DataBatch::from_rows(row_schema, std::slice::from_ref(&row));
+                        if !eval_bool(&batch, &pred.expr, 0, &EmptyDataSource, 1)? {
+                            continue;
+                        }
+                    }
+                    results.push((tid, row));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn try_dml_index_lookup(
+        &self,
+        table: &TableSchema,
+        table_indexes: &[crate::catalog::IndexSchema],
+        expr: &BoundExpr,
+    ) -> Option<Vec<TupleId>> {
+        let mut eq_pairs: Vec<(usize, &ScalarValue)> = Vec::new();
+        fn collect_eq<'a>(e: &'a BoundExpr, out: &mut Vec<(usize, &'a ScalarValue)>) {
+            match e {
+                BoundExpr::Binary {
+                    left,
+                    op: BinaryOperator::And,
+                    right,
+                } => {
+                    collect_eq(left, out);
+                    collect_eq(right, out);
+                }
+                BoundExpr::Binary {
+                    left,
+                    op: BinaryOperator::Eq,
+                    right,
+                } => match (left.as_ref(), right.as_ref()) {
+                    (BoundExpr::Column(c), BoundExpr::Literal(v)) if !v.is_null() => {
+                        out.push((*c, v));
+                    }
+                    (BoundExpr::Literal(v), BoundExpr::Column(c)) if !v.is_null() => {
+                        out.push((*c, v));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        collect_eq(expr, &mut eq_pairs);
+        if eq_pairs.is_empty() {
+            return None;
+        }
+        for idx in table_indexes {
+            if idx.column_ids.len() != 1 {
+                continue;
+            }
+            let (col_ord, col_schema) = table.column_by_id(idx.column_ids[0])?;
+            if let Some((_, lit)) = eq_pairs.iter().find(|(ord, _)| *ord == col_ord)
+                && let Ok(casted) = lit.cast_to(&col_schema.data_type)
+            {
+                let key = CompositeKey::single(casted.to_key());
+                if let Some(tree) = self.get_index(&idx.name)
+                    && let Ok(tids) =
+                        tree.read_with(|t| t.lookup_slice(&key).unwrap_or(&[]).to_vec())
+                {
+                    return Some(tids);
+                }
+            }
+        }
+        None
+    }
+
+    fn eval_returning(
+        &self,
+        table: &TableSchema,
+        items: &[SelectItem],
+        rows: Vec<Row>,
+        params: &[ScalarValue],
+    ) -> DqlResult<QueryResult> {
+        let base_schema: Vec<OutputColumn> = table
+            .columns
+            .iter()
+            .map(|c| OutputColumn {
+                table_alias: Some(table.name.clone()),
+                name: c.name.clone(),
+                data_type: c.data_type.clone(),
+                nullable: c.nullable,
+            })
+            .collect();
+        let (out_cols, exprs) = {
+            let cat = self.read_catalog()?;
+            let mut planner = QueryPlanner::with_params(&cat, params);
+            let mut out_cols = Vec::new();
+            let mut exprs = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                match item {
+                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                        for (ci, col) in base_schema.iter().enumerate() {
+                            out_cols.push(col.clone());
+                            exprs.push(BoundExpr::Column(ci));
+                        }
+                    }
+                    SelectItem::Expr { expr, alias } => {
+                        let bound = planner.bind_expr(expr, &base_schema)?;
+                        out_cols.push(OutputColumn {
+                            table_alias: None,
+                            name: alias.clone().unwrap_or_else(|| format!("col_{}", idx + 1)),
+                            data_type: bound.data_type,
+                            nullable: bound.nullable,
+                        });
+                        exprs.push(bound.expr);
+                    }
+                }
+            }
+            (out_cols, exprs)
+        };
+        let batch = DataBatch::from_rows(&base_schema, &rows);
+        let mut out_rows = Vec::with_capacity(rows.len());
+        for r in 0..rows.len() {
+            let mut vals = Vec::with_capacity(exprs.len());
+            for e in &exprs {
+                vals.push(eval_scalar_expr(e, &batch, r, &EmptyDataSource, 1)?);
+            }
+            out_rows.push(vals);
+        }
+        Ok(QueryResult::Rows {
+            columns: out_cols,
+            rows: out_rows,
+        })
+    }
+
+    /// Generate virtual system table rows for `dql_catalog.dql_tables`, `dql_columns`, `dql_indexes`.
+    fn system_table_batch(
+        &self,
+        table: &TableSchema,
+        projection: &[usize],
+    ) -> DqlResult<DataBatch> {
+        let cat = self.read_catalog()?;
+        let all_rows: Vec<Row> = match table.name.as_str() {
+            "dql_tables" => cat
+                .all_tables()
+                .map(|t| {
+                    vec![
+                        ScalarValue::Int32(t.table_id as i32),
+                        ScalarValue::Text(t.schema_name.clone()),
+                        ScalarValue::Text(t.name.clone()),
+                        ScalarValue::Timestamp(t.created_at as i64),
+                        ScalarValue::Text(t.storage_format.clone()),
+                        ScalarValue::Int64(t.row_count_estimate as i64),
+                    ]
+                })
+                .collect(),
+            "dql_columns" => {
+                let mut rows = Vec::new();
+                for t in cat.all_tables() {
+                    for c in &t.columns {
+                        rows.push(vec![
+                            ScalarValue::Int32(t.table_id as i32),
+                            ScalarValue::Int32(c.column_id as i32),
+                            ScalarValue::Text(c.name.clone()),
+                            ScalarValue::Text(c.data_type.type_name()),
+                            ScalarValue::Bool(c.nullable),
+                            ScalarValue::Null,
+                            ScalarValue::Int16(c.ordinal_pos as i16),
+                        ]);
+                    }
+                }
+                rows
+            }
+            "dql_indexes" => cat
+                .all_indexes()
+                .map(|i| {
+                    vec![
+                        ScalarValue::Int32(i.index_id as i32),
+                        ScalarValue::Int32(i.table_id as i32),
+                        ScalarValue::Text(i.name.clone()),
+                        ScalarValue::Text(i.index_type.clone()),
+                        ScalarValue::Bool(i.is_unique),
+                        ScalarValue::Bool(i.is_primary),
+                        ScalarValue::Text(format!("{:?}", i.column_ids)),
+                    ]
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let proj_schema: Vec<OutputColumn> = projection
+            .iter()
+            .map(|&idx| OutputColumn {
+                table_alias: Some(table.name.clone()),
+                name: table.columns[idx].name.clone(),
+                data_type: table.columns[idx].data_type.clone(),
+                nullable: table.columns[idx].nullable,
+            })
+            .collect();
+        let projected_rows: Vec<Row> = all_rows
+            .into_iter()
+            .map(|r| projection.iter().map(|&i| r[i].clone()).collect())
+            .collect();
+        Ok(DataBatch::from_rows(&proj_schema, &projected_rows))
+    }
+}
+
+fn extract_index_key(table: &TableSchema, col_ids: &[u32], row: &Row) -> CompositeKey {
+    let keys = col_ids
+        .iter()
+        .map(|&cid| {
+            table
+                .column_by_id(cid)
+                .map(|(ord, _)| row[ord].to_key())
+                .unwrap_or(SqlKey::Null)
+        })
+        .collect();
+    CompositeKey(keys)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_page_slice_into(
+    pages: &[u32],
+    projection: &[usize],
+    proj_types: &[DataType],
+    columns: &[ColumnSchema],
+    buffer_pool: &ShardedBufferPool<AnyPageStore>,
+    tx_mgr: &TransactionManager,
+    vm: &VisibilityMap,
+    snapshot: &Snapshot,
+    batch_size: usize,
+    cols: &mut Vec<ColumnVector>,
+    count: &mut usize,
+    batches: &mut Vec<DataBatch>,
+) -> DqlResult<()> {
+    for &pid in pages {
+        let all_vis = vm.is_all_visible(pid);
+        buffer_pool.with_page(pid, |page| {
+            let slot_count = page.slot_count();
+            for slot in 0..slot_count {
+                let Some(raw) = page.read_record_slice(slot)? else {
+                    continue;
+                };
+                if !all_vis {
+                    let hdr = RecordSchema::decode_header(raw)?;
+                    if !tx_mgr.is_visible(hdr, snapshot) {
+                        continue;
+                    }
+                }
+                if !projection.is_empty() {
+                    RecordSchema::decode_projected_cols(columns, raw, projection, cols)?;
+                }
+                *count += 1;
+                if *count >= batch_size {
+                    let completed = std::mem::replace(
+                        cols,
+                        proj_types
+                            .iter()
+                            .map(|dt| ColumnVector::with_capacity(dt, batch_size))
+                            .collect(),
+                    );
+                    batches.push(DataBatch {
+                        columns: completed,
+                        num_rows: *count,
+                        selection: None,
+                    });
+                    *count = 0;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Lock-free-on-reads Storage-backed `TableDataSource` connecting Vectorized Execution directly to
+/// `ShardedBufferPool`, `SlottedPage`, `RecordSchema` (projected columnar decode), `TransactionManager`
+/// (MVCC), `ConcurrentBPlusTree` indexes, and Morsel-Driven Parallel Scans!
+struct StorageDataSource<'a> {
+    inner: &'a EngineInner,
+    snapshot: &'a Snapshot,
+}
+
+impl<'a> TableDataSource for StorageDataSource<'a> {
+    fn seq_scan(
+        &self,
+        table_id: u32,
+        projection: &[usize],
+        batch_size: usize,
+    ) -> DqlResult<Vec<DataBatch>> {
+        let catalog = self.inner.read_catalog()?;
+        let table = catalog.lookup_table_by_id(table_id).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::NotFound,
+                "storage::seq_scan",
+                "table_id {} not found",
+                table_id
+            )
+        })?;
+
+        if table.schema_name == "dql_catalog" {
+            let table_owned = table.clone();
+            drop(catalog);
+            let batch = self.inner.system_table_batch(&table_owned, projection)?;
+            return Ok(if batch.is_empty() {
+                Vec::new()
+            } else {
+                vec![batch]
+            });
+        }
+
+        if table.pages.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let columns = table.columns.as_slice();
+        let proj_types: Vec<DataType> = projection
+            .iter()
+            .map(|&i| columns[i].data_type.clone())
+            .collect();
+
+        let tx_mgr = self.inner.read_tx_mgr()?;
+        let vm = self
+            .inner
+            .vm
+            .read()
+            .map_err(|_| dql_err!(ErrorCode::Internal, "storage::vm", "lock poisoned"))?;
+
+        let workers = self.inner.config.effective_workers();
+        if workers <= 1 || table.pages.len() < PARALLEL_SCAN_MIN_PAGES {
+            let mut batches = Vec::new();
+            let mut cols: Vec<ColumnVector> = proj_types
+                .iter()
+                .map(|dt| ColumnVector::with_capacity(dt, batch_size))
+                .collect();
+            let mut count = 0usize;
+            scan_page_slice_into(
+                &table.pages,
+                projection,
+                &proj_types,
+                columns,
+                &self.inner.buffer_pool,
+                &tx_mgr,
+                &vm,
+                self.snapshot,
+                batch_size,
+                &mut cols,
+                &mut count,
+                &mut batches,
+            )?;
+            if count > 0 {
+                batches.push(DataBatch {
+                    columns: cols,
+                    num_rows: count,
+                    selection: None,
+                });
+            }
+            return Ok(batches);
+        }
+
+        // Morsel-driven work-stealing parallel scan across `ShardedBufferPool`!
+        let pages = table.pages.as_slice();
+        let next_morsel = AtomicUsize::new(0);
+        let worker_count = workers.min(pages.len().div_ceil(MORSEL_PAGES));
+        let buffer_pool = &self.inner.buffer_pool;
+        let tx_ref: &TransactionManager = &tx_mgr;
+        let vm_ref: &VisibilityMap = &vm;
+        let snap_ref = self.snapshot;
+
+        let worker_results: Vec<DqlResult<Vec<DataBatch>>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| -> DqlResult<Vec<DataBatch>> {
+                    let mut local_batches = Vec::new();
+                    let mut cols: Vec<ColumnVector> = proj_types
+                        .iter()
+                        .map(|dt| ColumnVector::with_capacity(dt, batch_size))
+                        .collect();
+                    let mut count = 0usize;
+                    loop {
+                        let start = next_morsel.fetch_add(MORSEL_PAGES, Ordering::Relaxed);
+                        if start >= pages.len() {
+                            break;
+                        }
+                        let end = (start + MORSEL_PAGES).min(pages.len());
+                        scan_page_slice_into(
+                            &pages[start..end],
+                            projection,
+                            &proj_types,
+                            columns,
+                            buffer_pool,
+                            tx_ref,
+                            vm_ref,
+                            snap_ref,
+                            batch_size,
+                            &mut cols,
+                            &mut count,
+                            &mut local_batches,
+                        )?;
+                    }
+                    if count > 0 {
+                        local_batches.push(DataBatch {
+                            columns: cols,
+                            num_rows: count,
+                            selection: None,
+                        });
+                    }
+                    Ok(local_batches)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(dql_err!(
+                            ErrorCode::Internal,
+                            "storage::parallel_scan",
+                            "worker panicked"
+                        ))
+                    })
+                })
+                .collect()
+        });
+
+        let mut merged = Vec::new();
+        for res in worker_results {
+            merged.extend(res?);
+        }
+        Ok(merged)
+    }
+
+    fn index_scan(
+        &self,
+        table_id: u32,
+        index_name: &str,
+        bounds: &IndexBounds,
+        projection: &[usize],
+        batch_size: usize,
+    ) -> DqlResult<Vec<DataBatch>> {
+        let Some(tree) = self.inner.get_index(index_name) else {
+            return self.seq_scan(table_id, projection, batch_size);
+        };
+
+        let catalog = self.inner.read_catalog()?;
+        let table = catalog.lookup_table_by_id(table_id).ok_or_else(|| {
+            dql_err!(
+                ErrorCode::NotFound,
+                "storage::index_scan",
+                "table_id {} not found",
+                table_id
+            )
+        })?;
+
+        let tids: Vec<TupleId> = tree.read_with(|t| match bounds {
+            IndexBounds::Exact(key) => t.lookup_slice(key).unwrap_or(&[]).to_vec(),
+            IndexBounds::Range { low, high } => {
+                let lo = match low {
+                    Bound::Included(k) => Bound::Included(k),
+                    Bound::Excluded(k) => Bound::Excluded(k),
+                    Bound::Unbounded => Bound::Unbounded,
+                };
+                let hi = match high {
+                    Bound::Included(k) => Bound::Included(k),
+                    Bound::Excluded(k) => Bound::Excluded(k),
+                    Bound::Unbounded => Bound::Unbounded,
+                };
+                t.range_iter(lo, hi).map(|(_, &tid)| tid).collect()
+            }
+            IndexBounds::InList(keys) => {
+                let mut out = Vec::new();
+                let mut seen: FxHashSet<TupleId> = FxHashSet::default();
+                for k in keys {
+                    if let Some(slice) = t.lookup_slice(k) {
+                        for &tid in slice {
+                            if seen.insert(tid) {
+                                out.push(tid);
+                            }
+                        }
+                    }
+                }
+                out
+            }
+        })?;
+
+        if tids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let columns = table.columns.as_slice();
+        let proj_types: Vec<DataType> = projection
+            .iter()
+            .map(|&i| columns[i].data_type.clone())
+            .collect();
+        let mut cols: Vec<ColumnVector> = proj_types
+            .iter()
+            .map(|dt| ColumnVector::with_capacity(dt, tids.len().min(batch_size)))
+            .collect();
+        let mut batches = Vec::new();
+        let mut count = 0usize;
+        let tx_mgr = self.inner.read_tx_mgr()?;
+
+        for tid in tids {
+            let hit = self
+                .inner
+                .buffer_pool
+                .with_page(tid.page_id, |page| {
+                    let Some(raw) = page.read_record_slice(tid.slot_id)? else {
+                        return Ok(false);
+                    };
+                    let hdr = RecordSchema::decode_header(raw)?;
+                    if !tx_mgr.is_visible(hdr, self.snapshot) {
+                        return Ok(false);
+                    }
+                    if !projection.is_empty() {
+                        RecordSchema::decode_projected_cols(columns, raw, projection, &mut cols)?;
+                    }
+                    Ok(true)
+                })?
+                .unwrap_or(false);
+
+            if hit {
+                count += 1;
+                if count >= batch_size {
+                    let completed = std::mem::replace(
+                        &mut cols,
+                        proj_types
+                            .iter()
+                            .map(|dt| ColumnVector::with_capacity(dt, batch_size))
+                            .collect(),
+                    );
+                    batches.push(DataBatch {
+                        columns: completed,
+                        num_rows: count,
+                        selection: None,
+                    });
+                    count = 0;
+                }
+            }
+        }
+
+        if count > 0 {
+            batches.push(DataBatch {
+                columns: cols,
+                num_rows: count,
+                selection: None,
+            });
+        }
+        Ok(batches)
+    }
+}
+
+struct EmptyDataSource;
+impl TableDataSource for EmptyDataSource {
+    fn seq_scan(&self, _: u32, _: &[usize], _: usize) -> DqlResult<Vec<DataBatch>> {
+        Ok(Vec::new())
+    }
+    fn index_scan(
+        &self,
+        _: u32,
+        _: &str,
+        _: &IndexBounds,
+        _: &[usize],
+        _: usize,
+    ) -> DqlResult<Vec<DataBatch>> {
+        Ok(Vec::new())
+    }
+}
