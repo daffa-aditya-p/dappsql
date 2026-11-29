@@ -112,15 +112,54 @@ function Install-Binary([string]$SourceBin) {
     Move-Item -Path $tmpDest -Destination $TargetBin -Force
 }
 
+function Resolve-LatestTag {
+    # Prefer web redirect (/releases/latest -> /releases/tag/<tag>) to avoid GitHub API 60/hr IP rate limits.
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+        $req.Method = "HEAD"
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "dappsql-installer"
+        $req.Timeout = 10000
+        $resp = $req.GetResponse()
+        try {
+            $loc = $resp.Headers["Location"]
+            if ($loc -and ($loc -match "/releases/tag/([^/?#]+)")) {
+                return $Matches[1]
+            }
+        } finally {
+            $resp.Close()
+        }
+    } catch [System.Net.WebException] {
+        $resp = $_.Exception.Response
+        if ($resp) {
+            try {
+                $loc = $resp.Headers["Location"]
+                if ($loc -and ($loc -match "/releases/tag/([^/?#]+)")) {
+                    return $Matches[1]
+                }
+            } finally {
+                $resp.Close()
+            }
+        }
+    } catch {
+        # Fall through to REST API
+    }
+
+    try {
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "dappsql-installer" }
+        if (-not [string]::IsNullOrWhiteSpace($release.tag_name)) {
+            return $release.tag_name
+        }
+    } catch {
+        return $null
+    }
+    return $null
+}
+
 function Try-Prebuilt([string]$Target, [string]$TmpDir) {
     $tag = $Version
     if ($tag -eq "latest") {
-        try {
-            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "dappsql-installer" }
-            $tag = $release.tag_name
-        } catch {
-            return $false
-        }
+        $tag = Resolve-LatestTag
         if ([string]::IsNullOrWhiteSpace($tag)) {
             return $false
         }

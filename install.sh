@@ -226,14 +226,46 @@ install_binary() {
     fi
 }
 
+resolve_latest_tag() {
+    latest_url="https://github.com/${REPO}/releases/latest"
+    resolved=""
+
+    # Prefer web redirect (/releases/latest -> /releases/tag/<tag>) to avoid GitHub API 60/hr IP rate limits.
+    if command -v curl >/dev/null 2>&1; then
+        eff="$(curl -fsSL --connect-timeout 10 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
+        case "$eff" in
+            */releases/tag/*)
+                resolved="${eff##*/releases/tag/}"
+                resolved="${resolved%%\?*}"
+                ;;
+        esac
+    elif command -v wget >/dev/null 2>&1; then
+        loc="$(wget --max-redirect=0 -S "$latest_url" 2>&1 | sed -n 's/^[[:space:]]*[Ll]ocation:[[:space:]]*.*\/releases\/tag\/\([^[:space:]\r?]*\).*/\1/p' | head -n 1 || true)"
+        resolved="$loc"
+    fi
+
+    if [ -n "$resolved" ]; then
+        printf '%s' "$resolved"
+        return 0
+    fi
+
+    # Fallback to GitHub REST API
+    api_url="https://api.github.com/repos/${REPO}/releases/latest"
+    json="$(http_text "$api_url" 2>/dev/null || true)"
+    tag_from_api="$(printf '%s\n' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [ -n "$tag_from_api" ]; then
+        printf '%s' "$tag_from_api"
+        return 0
+    fi
+    return 1
+}
+
 try_prebuilt() {
     target="$1"
     tag="$VERSION"
 
     if [ "$tag" = "latest" ]; then
-        api_url="https://api.github.com/repos/${REPO}/releases/latest"
-        json="$(http_text "$api_url" 2>/dev/null || true)"
-        tag="$(printf '%s\n' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        tag="$(resolve_latest_tag || true)"
         if [ -z "$tag" ]; then
             return 1
         fi
