@@ -7,6 +7,19 @@ use crate::{
 
 pub const MVCC_HEADER_SIZE: usize = 24;
 
+/// Top bit of `cmin`: when set, bytes `24..26` store `encoded_col_count: u16 LE`
+/// followed by `ceil(encoded_col_count / 8)` NULL bitmap bytes and column payloads.
+/// Enables O(1) `ALTER TABLE ADD COLUMN` without rewriting existing heap pages!
+pub const TUPLE_FLAG_SCHEMA_V2: u32 = 0x8000_0000;
+/// Second top bit of `cmin`: when set, bytes `24..32` store an 8-byte overflow pointer
+/// `[first_overflow_page_id: u32 LE, total_payload_len: u32 LE]` pointing to a linked chain
+/// of `PageType::Overflow` pages holding the full encoded tuple payload (after the 24-byte MVCC header).
+pub const TUPLE_FLAG_OVERFLOW: u32 = 0x4000_0000;
+/// Mask for the logical 30-bit `cmin` command ID (up to ~1 billion commands per txn).
+pub const CMD_ID_MASK: u32 = 0x3FFF_FFFF;
+/// Inline stub size for overflow tuples: 24-byte MVCC header + 4-byte page_id + 4-byte payload_len.
+pub const OVERFLOW_STUB_SIZE: usize = MVCC_HEADER_SIZE + 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TupleHeader {
     pub xmin: u64,
@@ -61,6 +74,63 @@ impl RecordSchema {
         self.columns.len()
     }
 
+    /// Extract raw `cmin` word including tuple format flags.
+    #[inline]
+    pub fn raw_cmin_word(bytes: &[u8]) -> Option<u32> {
+        if bytes.len() < MVCC_HEADER_SIZE {
+            return None;
+        }
+        Some(u32::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19],
+        ]))
+    }
+
+    /// Returns `true` if the tuple uses v2 self-describing column-count encoding.
+    #[inline]
+    pub fn is_schema_v2(bytes: &[u8]) -> bool {
+        Self::raw_cmin_word(bytes)
+            .map(|w| (w & TUPLE_FLAG_SCHEMA_V2) != 0)
+            .unwrap_or(false)
+    }
+
+    /// If `bytes` is an overflow stub tuple, returns `Some((first_overflow_page_id, total_payload_len))`.
+    #[inline]
+    pub fn overflow_stub_info(bytes: &[u8]) -> Option<(u32, u32)> {
+        let raw_cmin = Self::raw_cmin_word(bytes)?;
+        if (raw_cmin & TUPLE_FLAG_OVERFLOW) == 0 || bytes.len() < OVERFLOW_STUB_SIZE {
+            return None;
+        }
+        let first_page = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let payload_len = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+        Some((first_page, payload_len))
+    }
+
+    /// Build a 32-byte inline overflow stub carrying the original 24-byte MVCC header
+    /// (with `TUPLE_FLAG_OVERFLOW` set in `cmin`) plus `(first_overflow_page_id, total_payload_len)`.
+    pub fn encode_overflow_stub(
+        full_encoded: &[u8],
+        first_overflow_page_id: u32,
+        payload_len: u32,
+    ) -> Vec<u8> {
+        let mut stub = Vec::with_capacity(OVERFLOW_STUB_SIZE);
+        stub.extend_from_slice(&full_encoded[..MVCC_HEADER_SIZE]);
+        let raw_cmin = u32::from_le_bytes([stub[16], stub[17], stub[18], stub[19]]);
+        stub[16..20].copy_from_slice(&(raw_cmin | TUPLE_FLAG_OVERFLOW).to_le_bytes());
+        stub.extend_from_slice(&first_overflow_page_id.to_le_bytes());
+        stub.extend_from_slice(&payload_len.to_le_bytes());
+        stub
+    }
+
+    /// Reassemble a materialized full tuple from an inline overflow stub and the reassembled payload bytes.
+    pub fn materialize_from_overflow(stub: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MVCC_HEADER_SIZE + payload.len());
+        out.extend_from_slice(&stub[..MVCC_HEADER_SIZE]);
+        let raw_cmin = u32::from_le_bytes([out[16], out[17], out[18], out[19]]);
+        out[16..20].copy_from_slice(&(raw_cmin & !TUPLE_FLAG_OVERFLOW).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
     /// O(1) zero-allocation MVCC header decode so invisible tuples are skipped before decoding any column payload.
     #[inline]
     pub fn decode_header(bytes: &[u8]) -> DqlResult<TupleHeader> {
@@ -73,6 +143,7 @@ impl RecordSchema {
                 MVCC_HEADER_SIZE
             ));
         }
+        let raw_cmin = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         Ok(TupleHeader {
             xmin: u64::from_le_bytes([
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -81,13 +152,59 @@ impl RecordSchema {
                 bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
                 bytes[15],
             ]),
-            cmin: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            cmin: raw_cmin & CMD_ID_MASK,
             cmax: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
         })
     }
 
+    /// Resolve `(encoded_col_count, bitmap_start, payload_start)` for either v2 or legacy v1 tuples.
+    #[inline]
+    fn payload_layout(columns_len: usize, bytes: &[u8]) -> DqlResult<(usize, usize, usize)> {
+        if bytes.len() < MVCC_HEADER_SIZE {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "record_schema::decode",
+                "record shorter than MVCC header"
+            ));
+        }
+        let raw_cmin = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        if (raw_cmin & TUPLE_FLAG_SCHEMA_V2) != 0 {
+            if bytes.len() < MVCC_HEADER_SIZE + 2 {
+                return Err(dql_err!(
+                    ErrorCode::StorageError,
+                    "record_schema::decode",
+                    "v2 record truncated before column count"
+                ));
+            }
+            let encoded_cols = u16::from_le_bytes([bytes[24], bytes[25]]) as usize;
+            let bitmap_start = MVCC_HEADER_SIZE + 2;
+            let null_bitmap_len = encoded_cols.div_ceil(8);
+            let payload_start = bitmap_start + null_bitmap_len;
+            if bytes.len() < payload_start {
+                return Err(dql_err!(
+                    ErrorCode::StorageError,
+                    "record_schema::decode",
+                    "v2 record truncated before NULL bitmap"
+                ));
+            }
+            Ok((encoded_cols.min(columns_len), bitmap_start, payload_start))
+        } else {
+            let bitmap_start = MVCC_HEADER_SIZE;
+            let null_bitmap_len = columns_len.div_ceil(8);
+            let payload_start = bitmap_start + null_bitmap_len;
+            if bytes.len() < payload_start {
+                return Err(dql_err!(
+                    ErrorCode::StorageError,
+                    "record_schema::decode",
+                    "record truncated before NULL bitmap"
+                ));
+            }
+            Ok((columns_len, bitmap_start, payload_start))
+        }
+    }
+
     pub fn encode(&self, version: &RecordVersion) -> DqlResult<Vec<u8>> {
-        let mut buf = Vec::with_capacity(MVCC_HEADER_SIZE + self.columns.len() * 8 + 16);
+        let mut buf = Vec::with_capacity(MVCC_HEADER_SIZE + 2 + self.columns.len() * 8 + 16);
         self.encode_into(version, &mut buf)?;
         Ok(buf)
     }
@@ -103,11 +220,14 @@ impl RecordSchema {
             ));
         }
         bytes.clear();
-        let null_bitmap_len = self.columns.len().div_ceil(8);
+        let encoded_cols = self.columns.len();
+        let null_bitmap_len = encoded_cols.div_ceil(8);
+        let flagged_cmin = (version.cmin & CMD_ID_MASK) | TUPLE_FLAG_SCHEMA_V2;
         bytes.extend_from_slice(&version.xmin.to_le_bytes());
         bytes.extend_from_slice(&version.xmax.to_le_bytes());
-        bytes.extend_from_slice(&version.cmin.to_le_bytes());
+        bytes.extend_from_slice(&flagged_cmin.to_le_bytes());
         bytes.extend_from_slice(&version.cmax.to_le_bytes());
+        bytes.extend_from_slice(&(encoded_cols as u16).to_le_bytes());
         let bitmap_pos = bytes.len();
         bytes.resize(bitmap_pos + null_bitmap_len, 0);
         for (idx, (column, value)) in self.columns.iter().zip(&version.values).enumerate() {
@@ -122,19 +242,16 @@ impl RecordSchema {
 
     pub fn decode(&self, bytes: &[u8]) -> DqlResult<RecordVersion> {
         let header = Self::decode_header(bytes)?;
-        let null_bitmap_len = self.columns.len().div_ceil(8);
-        let payload_start = MVCC_HEADER_SIZE + null_bitmap_len;
-        if bytes.len() < payload_start {
-            return Err(dql_err!(
-                ErrorCode::StorageError,
-                "record_schema::decode",
-                "record truncated before NULL bitmap"
-            ));
-        }
-        let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+        let (encoded_cols, bitmap_start, payload_start) =
+            Self::payload_layout(self.columns.len(), bytes)?;
+        let bitmap = &bytes[bitmap_start..payload_start];
         let mut cursor = payload_start;
         let mut values = Vec::with_capacity(self.columns.len());
         for (idx, column) in self.columns.iter().enumerate() {
+            if idx >= encoded_cols {
+                values.push(column.missing_default.clone().unwrap_or(ScalarValue::Null));
+                continue;
+            }
             let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
             if is_null {
                 values.push(ScalarValue::Null);
@@ -159,15 +276,8 @@ impl RecordSchema {
         bytes: &[u8],
         projection: &[usize],
     ) -> DqlResult<Vec<ScalarValue>> {
-        let null_bitmap_len = self.columns.len().div_ceil(8);
-        let payload_start = MVCC_HEADER_SIZE + null_bitmap_len;
-        if bytes.len() < payload_start {
-            return Err(dql_err!(
-                ErrorCode::StorageError,
-                "record_schema::decode_projected",
-                "record truncated"
-            ));
-        }
+        let (encoded_cols, bitmap_start, payload_start) =
+            Self::payload_layout(self.columns.len(), bytes)?;
         let max_needed = projection.iter().copied().max().unwrap_or(0);
         if !projection.is_empty() && max_needed >= self.columns.len() {
             return Err(dql_err!(
@@ -181,13 +291,20 @@ impl RecordSchema {
         for &idx in projection {
             needed[idx] = true;
         }
-        let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+        let bitmap = &bytes[bitmap_start..payload_start];
         let mut cursor = payload_start;
         let mut decoded_slots: Vec<Option<ScalarValue>> = vec![None; self.columns.len()];
 
         for (idx, column) in self.columns.iter().enumerate() {
             if !projection.is_empty() && idx > max_needed {
                 break;
+            }
+            if idx >= encoded_cols {
+                if needed[idx] {
+                    decoded_slots[idx] =
+                        Some(column.missing_default.clone().unwrap_or(ScalarValue::Null));
+                }
+                continue;
             }
             let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
             if is_null {
@@ -218,19 +335,16 @@ impl RecordSchema {
         bytes: &[u8],
         cols: &mut [crate::execution::ColumnVector],
     ) -> DqlResult<()> {
-        let null_bitmap_len = self.columns.len().div_ceil(8);
-        let payload_start = MVCC_HEADER_SIZE + null_bitmap_len;
-        if bytes.len() < payload_start {
-            return Err(dql_err!(
-                ErrorCode::StorageError,
-                "record_schema::decode_into_columns",
-                "record truncated before NULL bitmap"
-            ));
-        }
-        let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+        let (encoded_cols, bitmap_start, payload_start) =
+            Self::payload_layout(self.columns.len(), bytes)?;
+        let bitmap = &bytes[bitmap_start..payload_start];
         let mut cursor = payload_start;
 
         for (idx, (column, col_vec)) in self.columns.iter().zip(cols.iter_mut()).enumerate() {
+            if idx >= encoded_cols {
+                col_vec.push_scalar(column.missing_default.clone().unwrap_or(ScalarValue::Null));
+                continue;
+            }
             let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
             if is_null {
                 col_vec.push_scalar(ScalarValue::Null);
@@ -264,21 +378,19 @@ impl RecordSchema {
         if projection.is_empty() {
             return Ok(());
         }
-        let null_bitmap_len = columns.len().div_ceil(8);
-        let payload_start = MVCC_HEADER_SIZE + null_bitmap_len;
-        if bytes.len() < payload_start {
-            return Err(dql_err!(
-                ErrorCode::StorageError,
-                "record_schema::decode_projected_cols",
-                "record truncated before NULL bitmap"
-            ));
-        }
+        let (encoded_cols, bitmap_start, payload_start) =
+            Self::payload_layout(columns.len(), bytes)?;
         // Fast path: full sequential projection `0..columns.len()`.
         if projection.len() == columns.len() && projection.iter().enumerate().all(|(i, &p)| i == p)
         {
-            let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+            let bitmap = &bytes[bitmap_start..payload_start];
             let mut cursor = payload_start;
             for (idx, (column, col_vec)) in columns.iter().zip(cols.iter_mut()).enumerate() {
+                if idx >= encoded_cols {
+                    col_vec
+                        .push_scalar(column.missing_default.clone().unwrap_or(ScalarValue::Null));
+                    continue;
+                }
                 let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
                 if is_null {
                     col_vec.push_scalar(ScalarValue::Null);
@@ -299,13 +411,22 @@ impl RecordSchema {
                     max_needed
                 ));
             }
-            let bitmap = &bytes[MVCC_HEADER_SIZE..payload_start];
+            let bitmap = &bytes[bitmap_start..payload_start];
             let mut cursor = payload_start;
             let mut proj_pos = 0usize;
 
             for (idx, column) in columns.iter().enumerate() {
                 if idx > max_needed {
                     break;
+                }
+                if idx >= encoded_cols {
+                    if projection[proj_pos] == idx {
+                        cols[proj_pos].push_scalar(
+                            column.missing_default.clone().unwrap_or(ScalarValue::Null),
+                        );
+                        proj_pos += 1;
+                    }
+                    continue;
                 }
                 let is_null = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
                 if projection[proj_pos] == idx {
@@ -697,6 +818,8 @@ mod tests {
                 is_unique: true,
                 is_serial: false,
                 check_expr: None,
+                missing_default: None,
+                max_len: None,
             },
             ColumnSchema {
                 column_id: 2,
@@ -709,6 +832,8 @@ mod tests {
                 is_unique: false,
                 is_serial: false,
                 check_expr: None,
+                missing_default: None,
+                max_len: None,
             },
             ColumnSchema {
                 column_id: 3,
@@ -721,6 +846,8 @@ mod tests {
                 is_unique: false,
                 is_serial: false,
                 check_expr: None,
+                missing_default: None,
+                max_len: None,
             },
         ])
     }

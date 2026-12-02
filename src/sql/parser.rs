@@ -25,14 +25,58 @@ pub fn parse_expr_str(input: &str) -> DqlResult<Expr> {
     Ok(expr)
 }
 
+/// Maximum expression / subquery / statement nesting depth (guards against stack overflow on
+/// pathological inputs like `((((1))))` x 10000 or `NOT NOT ...`, safe even on 1 MiB Windows/debug stacks).
+const MAX_PARSE_DEPTH: usize = 32;
+/// Maximum flat binary/set-op chain length (guards against stack overflow on recursive AST Drop
+/// and planning on pathological chains like `1+1+1+...` x 100000).
+const MAX_CHAIN_LEN: usize = 256;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    fn enter_depth(&mut self) -> DqlResult<()> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(dql_err!(
+                ErrorCode::StatementTooComplex,
+                "parser::depth",
+                "expression or query nesting depth exceeds limit ({})",
+                MAX_PARSE_DEPTH
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    #[inline]
+    fn check_chain_len(&self, count: usize) -> DqlResult<()> {
+        if count >= MAX_CHAIN_LEN {
+            return Err(dql_err!(
+                ErrorCode::StatementTooComplex,
+                "parser::chain",
+                "expression chain length exceeds limit ({})",
+                MAX_CHAIN_LEN
+            ));
+        }
+        Ok(())
     }
 
     fn parse_statements(&mut self) -> DqlResult<Vec<Statement>> {
@@ -53,6 +97,13 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> DqlResult<Statement> {
+        self.enter_depth()?;
+        let res = self.parse_statement_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_statement_inner(&mut self) -> DqlResult<Statement> {
         match self.current().kind.clone() {
             TokenKind::Keyword(Keyword::Create) => self.parse_create(),
             TokenKind::Keyword(Keyword::Drop) => self.parse_drop(),
@@ -236,6 +287,7 @@ impl Parser {
     fn parse_vacuum(&mut self) -> DqlResult<VacuumStmt> {
         let location = self.current().location;
         self.expect_keyword(Keyword::Vacuum)?;
+        let full = self.eat_keyword(Keyword::Full);
         let table = if matches!(self.current().kind, TokenKind::Identifier(_)) {
             Some(self.parse_object_name()?)
         } else {
@@ -245,6 +297,7 @@ impl Parser {
             node_type: AstNodeType::VacuumStmt,
             location,
             table,
+            full,
         })
     }
 
@@ -339,6 +392,25 @@ impl Parser {
                     }
                 }
                 self.expect(TokenMatcher::RParen)?;
+                // Accept optional MySQL table options (ENGINE=InnoDB, DEFAULT CHARSET=utf8mb4, COLLATE=..., AUTO_INCREMENT=N, COMMENT='...')
+                loop {
+                    let _ = self.eat_keyword(Keyword::Default);
+                    if self.eat_ident_ci("ENGINE")
+                        || self.eat_ident_ci("CHARSET")
+                        || self.eat_ident_ci("COLLATE")
+                        || self.eat_ident_ci("AUTO_INCREMENT")
+                        || self.eat_ident_ci("COMMENT")
+                        || self.eat_ident_ci("ROW_FORMAT")
+                        || (self.eat_ident_ci("CHARACTER") && self.eat_keyword(Keyword::Set))
+                    {
+                        let _ = self.eat(TokenMatcher::Eq);
+                        if !self.is_eof() && !self.matches(TokenMatcher::Semicolon) {
+                            self.advance();
+                        }
+                    } else {
+                        break;
+                    }
+                }
                 Ok(Statement::CreateTable(CreateTableStmt {
                     node_type: AstNodeType::CreateTableStmt,
                     location,
@@ -817,6 +889,13 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> DqlResult<SelectStmt> {
+        self.enter_depth()?;
+        let res = self.parse_select_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_select_inner(&mut self) -> DqlResult<SelectStmt> {
         let with = if self.eat_keyword(Keyword::With) {
             let _recursive = self.eat_keyword(Keyword::Recursive);
             let mut ctes = Vec::new();
@@ -860,7 +939,10 @@ impl Parser {
                 right: Box::new(right),
             }));
             let mut cursor = stmt.set_op.as_mut().unwrap();
+            let mut chain_len = 1usize;
             while let Some(next_op) = self.try_parse_set_op() {
+                self.check_chain_len(chain_len)?;
+                chain_len += 1;
                 let next_right = self.parse_select_core()?;
                 cursor.right.set_op = Some(Box::new(SetOpClause {
                     op: next_op,
@@ -1177,7 +1259,7 @@ impl Parser {
     fn parse_column_def_with_fks(&mut self) -> DqlResult<(ColumnDef, Vec<TableConstraint>)> {
         let location = self.current().location;
         let name = self.expect_identifier()?;
-        let (data_type, mut is_serial) = self.parse_data_type_with_serial()?;
+        let (data_type, mut is_serial, max_len) = self.parse_data_type_full()?;
         let mut nullable = !is_serial;
         let mut default_value = None;
         let mut is_primary_key = false;
@@ -1236,6 +1318,7 @@ impl Parser {
                 location,
                 name,
                 data_type,
+                max_len,
                 nullable,
                 default_value,
                 is_primary_key,
@@ -1290,13 +1373,13 @@ impl Parser {
         }
     }
 
-    fn parse_data_type(&mut self) -> DqlResult<DataType> {
-        let (dt, _) = self.parse_data_type_with_serial()?;
-        Ok(dt)
+    fn parse_data_type_with_len(&mut self) -> DqlResult<(DataType, Option<u32>)> {
+        let (dt, _, max_len) = self.parse_data_type_full()?;
+        Ok((dt, max_len))
     }
 
-    fn parse_data_type_with_serial(&mut self) -> DqlResult<(DataType, bool)> {
-        let name = match self.current().kind.clone() {
+    fn parse_data_type_full(&mut self) -> DqlResult<(DataType, bool, Option<u32>)> {
+        let mut name = match self.current().kind.clone() {
             TokenKind::Identifier(value) => {
                 self.advance();
                 value
@@ -1312,7 +1395,7 @@ impl Parser {
             self.expect(TokenMatcher::LParen)?;
             let dim = self.expect_usize()?;
             self.expect(TokenMatcher::RParen)?;
-            return Ok((DataType::Vector(dim), false));
+            return Ok((DataType::Vector(dim), false, None));
         }
         // Handle `DOUBLE PRECISION`
         if name.eq_ignore_ascii_case("DOUBLE") {
@@ -1320,7 +1403,13 @@ impl Parser {
             {
                 self.advance();
             }
-            return Ok((DataType::Float64, false));
+            return Ok((DataType::Float64, false, None));
+        }
+        // Handle `CHARACTER VARYING[(n)]` / `CHAR VARYING[(n)]`
+        if (name.eq_ignore_ascii_case("CHARACTER") || name.eq_ignore_ascii_case("CHAR"))
+            && self.eat_ident_ci("VARYING")
+        {
+            name = "VARCHAR".to_string();
         }
         // Handle `NUMERIC` / `DECIMAL` with optional `(precision[, scale])`
         if name.eq_ignore_ascii_case("NUMERIC") || name.eq_ignore_ascii_case("DECIMAL") {
@@ -1341,24 +1430,38 @@ impl Parser {
                 if s_usize > p_usize {
                     return Err(self.error("NUMERIC scale cannot exceed precision"));
                 }
-                return Ok((DataType::Decimal(p_usize as u8, s_usize as u8), false));
+                return Ok((DataType::Decimal(p_usize as u8, s_usize as u8), false, None));
             }
-            return Ok((DataType::Decimal(0, 0), false));
-        }
-        // Handle optional length modifiers like VARCHAR(255), INT(11)
-        if self.eat(TokenMatcher::LParen) {
-            while !self.matches(TokenMatcher::RParen) && !self.is_eof() {
-                self.advance();
-            }
-            self.expect(TokenMatcher::RParen)?;
+            return Ok((DataType::Decimal(0, 0), false, None));
         }
         let upper = name.to_ascii_uppercase();
+        let is_char_type = matches!(
+            upper.as_str(),
+            "VARCHAR" | "CHAR" | "CHARACTER" | "NVARCHAR" | "BPCHAR"
+        );
+        // Handle optional length modifiers like VARCHAR(255), CHAR(10), INT(11)
+        let mut max_len = None;
+        if self.eat(TokenMatcher::LParen) {
+            if is_char_type {
+                let n = self.expect_usize()?;
+                if n == 0 || n > u32::MAX as usize {
+                    return Err(self.error("character type length must be >= 1"));
+                }
+                max_len = Some(n as u32);
+                self.expect(TokenMatcher::RParen)?;
+            } else {
+                while !self.matches(TokenMatcher::RParen) && !self.is_eof() {
+                    self.advance();
+                }
+                self.expect(TokenMatcher::RParen)?;
+            }
+        }
         let is_serial = matches!(
             upper.as_str(),
             "SERIAL" | "SERIAL4" | "BIGSERIAL" | "SERIAL8" | "SMALLSERIAL" | "SERIAL2"
         );
         let dt = DataType::parse(&name).ok_or_else(|| self.error("unsupported data type"))?;
-        Ok((dt, is_serial))
+        Ok((dt, is_serial, max_len))
     }
 
     // -------------------------------------------------------------------------
@@ -1382,7 +1485,10 @@ impl Parser {
 
     fn parse_or(&mut self) -> DqlResult<Expr> {
         let mut expr = self.parse_and()?;
+        let mut count = 0usize;
         while self.eat_keyword(Keyword::Or) {
+            self.check_chain_len(count)?;
+            count += 1;
             let location = self.previous().location;
             let right = self.parse_and()?;
             expr = make_binary(expr, BinaryOperator::Or, right, location);
@@ -1392,7 +1498,10 @@ impl Parser {
 
     fn parse_and(&mut self) -> DqlResult<Expr> {
         let mut expr = self.parse_not()?;
+        let mut count = 0usize;
         while self.eat_keyword(Keyword::And) {
+            self.check_chain_len(count)?;
+            count += 1;
             let location = self.previous().location;
             let right = self.parse_not()?;
             expr = make_binary(expr, BinaryOperator::And, right, location);
@@ -1401,28 +1510,94 @@ impl Parser {
     }
 
     fn parse_not(&mut self) -> DqlResult<Expr> {
-        if self.eat_keyword(Keyword::Not) {
+        let mut not_locs: Vec<SourceLocation> = Vec::new();
+        while self.eat_keyword(Keyword::Not) {
             let location = self.previous().location;
             if self.eat_keyword(Keyword::Exists) {
-                return self.parse_exists_tail(location, true);
+                let mut expr = self.parse_exists_tail(location, true)?;
+                for loc in not_locs.into_iter().rev() {
+                    expr = Expr::Unary(UnaryExpr {
+                        node_type: AstNodeType::UnaryOp,
+                        location: loc,
+                        op: UnaryOperator::Not,
+                        expr: Box::new(expr),
+                    });
+                }
+                return Ok(expr);
             }
-            let expr = self.parse_not()?;
+            if self.depth + not_locs.len() >= MAX_PARSE_DEPTH {
+                return Err(dql_err!(
+                    ErrorCode::StatementTooComplex,
+                    "parser::depth",
+                    "expression or query nesting depth exceeds limit ({})",
+                    MAX_PARSE_DEPTH
+                ));
+            }
+            not_locs.push(location);
+        }
+        let mut expr = self.parse_comparison()?;
+        for loc in not_locs.into_iter().rev() {
+            expr = Expr::Unary(UnaryExpr {
+                node_type: AstNodeType::UnaryOp,
+                location: loc,
+                op: UnaryOperator::Not,
+                expr: Box::new(expr),
+            });
+        }
+        Ok(expr)
+    }
+
+    fn parse_like_tail(
+        &mut self,
+        expr: Expr,
+        case_insensitive: bool,
+        negated: bool,
+        location: SourceLocation,
+    ) -> DqlResult<Expr> {
+        let right = self.parse_concat()?;
+        let base = if self.eat_ident_ci("ESCAPE") {
+            let esc = self.parse_concat()?;
+            Expr::FuncCall(FuncCallExpr {
+                node_type: AstNodeType::FuncCall,
+                location,
+                name: if case_insensitive {
+                    "__ilike_escape".to_string()
+                } else {
+                    "__like_escape".to_string()
+                },
+                distinct: false,
+                args: vec![expr, right, esc],
+            })
+        } else {
+            make_binary(
+                expr,
+                if case_insensitive {
+                    BinaryOperator::ILike
+                } else {
+                    BinaryOperator::Like
+                },
+                right,
+                location,
+            )
+        };
+        if negated {
             Ok(Expr::Unary(UnaryExpr {
                 node_type: AstNodeType::UnaryOp,
                 location,
                 op: UnaryOperator::Not,
-                expr: Box::new(expr),
+                expr: Box::new(base),
             }))
         } else {
-            self.parse_comparison()
+            Ok(base)
         }
     }
 
     fn parse_comparison(&mut self) -> DqlResult<Expr> {
         let mut expr = self.parse_concat()?;
+        let mut count = 0usize;
         loop {
             let location = self.current().location;
-            expr = if self.eat(TokenMatcher::Eq) {
+            let next = if self.eat(TokenMatcher::Eq) {
                 let right = self.parse_concat()?;
                 make_binary(expr, BinaryOperator::Eq, right, location)
             } else if self.eat(TokenMatcher::NotEq) {
@@ -1441,11 +1616,9 @@ impl Parser {
                 let right = self.parse_concat()?;
                 make_binary(expr, BinaryOperator::Gte, right, location)
             } else if self.eat_keyword(Keyword::Like) {
-                let right = self.parse_concat()?;
-                make_binary(expr, BinaryOperator::Like, right, location)
+                self.parse_like_tail(expr, false, false, location)?
             } else if self.eat_keyword(Keyword::ILike) {
-                let right = self.parse_concat()?;
-                make_binary(expr, BinaryOperator::ILike, right, location)
+                self.parse_like_tail(expr, true, false, location)?
             } else if self.eat_keyword(Keyword::Is) {
                 let negated = self.eat_keyword(Keyword::Not);
                 let right = self.parse_concat()?;
@@ -1489,23 +1662,9 @@ impl Parser {
                 } else if self.eat_keyword(Keyword::In) {
                     self.parse_in_tail(expr, location, true)?
                 } else if self.eat_keyword(Keyword::Like) {
-                    let right = self.parse_concat()?;
-                    let like = make_binary(expr, BinaryOperator::Like, right, location);
-                    Expr::Unary(UnaryExpr {
-                        node_type: AstNodeType::UnaryOp,
-                        location,
-                        op: UnaryOperator::Not,
-                        expr: Box::new(like),
-                    })
+                    self.parse_like_tail(expr, false, true, location)?
                 } else if self.eat_keyword(Keyword::ILike) {
-                    let right = self.parse_concat()?;
-                    let ilike = make_binary(expr, BinaryOperator::ILike, right, location);
-                    Expr::Unary(UnaryExpr {
-                        node_type: AstNodeType::UnaryOp,
-                        location,
-                        op: UnaryOperator::Not,
-                        expr: Box::new(ilike),
-                    })
+                    self.parse_like_tail(expr, true, true, location)?
                 } else {
                     self.pos -= 1;
                     break;
@@ -1513,6 +1672,9 @@ impl Parser {
             } else {
                 break;
             };
+            self.check_chain_len(count)?;
+            count += 1;
+            expr = next;
         }
         Ok(expr)
     }
@@ -1523,34 +1685,46 @@ impl Parser {
         location: SourceLocation,
         negated: bool,
     ) -> DqlResult<Expr> {
-        self.expect(TokenMatcher::LParen)?;
-        let source = if self.matches_keyword(Keyword::Select) || self.matches_keyword(Keyword::With)
-        {
-            InListSource::Subquery(Box::new(self.parse_select()?))
-        } else {
-            InListSource::ExprList(self.parse_expr_list(TokenMatcher::RParen)?)
-        };
-        self.expect(TokenMatcher::RParen)?;
-        Ok(Expr::InList(InListExpr {
-            node_type: AstNodeType::InListExpr,
-            location,
-            expr: Box::new(expr),
-            source,
-            negated,
-        }))
+        self.enter_depth()?;
+        let res = (|| {
+            self.expect(TokenMatcher::LParen)?;
+            let source =
+                if self.matches_keyword(Keyword::Select) || self.matches_keyword(Keyword::With) {
+                    InListSource::Subquery(Box::new(self.parse_select()?))
+                } else {
+                    InListSource::ExprList(self.parse_expr_list(TokenMatcher::RParen)?)
+                };
+            self.expect(TokenMatcher::RParen)?;
+            Ok(Expr::InList(InListExpr {
+                node_type: AstNodeType::InListExpr,
+                location,
+                expr: Box::new(expr),
+                source,
+                negated,
+            }))
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_concat(&mut self) -> DqlResult<Expr> {
         let mut expr = self.parse_additive()?;
+        let mut count = 0usize;
         loop {
             let location = self.current().location;
             if self.eat(TokenMatcher::Concat) {
+                self.check_chain_len(count)?;
+                count += 1;
                 let right = self.parse_additive()?;
                 expr = make_binary(expr, BinaryOperator::Concat, right, location);
             } else if self.eat(TokenMatcher::L2Distance) {
+                self.check_chain_len(count)?;
+                count += 1;
                 let right = self.parse_additive()?;
                 expr = make_binary(expr, BinaryOperator::L2Distance, right, location);
             } else if self.eat(TokenMatcher::CosineDistance) {
+                self.check_chain_len(count)?;
+                count += 1;
                 let right = self.parse_additive()?;
                 expr = make_binary(expr, BinaryOperator::CosineDistance, right, location);
             } else {
@@ -1563,12 +1737,17 @@ impl Parser {
     /// Fixed left-associative additive parser (`+`, `-`) calling `parse_multiplicative()`.
     fn parse_additive(&mut self) -> DqlResult<Expr> {
         let mut expr = self.parse_multiplicative()?;
+        let mut count = 0usize;
         loop {
             let location = self.current().location;
             if self.eat(TokenMatcher::Plus) {
+                self.check_chain_len(count)?;
+                count += 1;
                 let right = self.parse_multiplicative()?;
                 expr = make_binary(expr, BinaryOperator::Add, right, location);
             } else if self.eat(TokenMatcher::Minus) {
+                self.check_chain_len(count)?;
+                count += 1;
                 let right = self.parse_multiplicative()?;
                 expr = make_binary(expr, BinaryOperator::Sub, right, location);
             } else {
@@ -1581,15 +1760,22 @@ impl Parser {
     /// Fixed left-associative multiplicative parser (`*`, `/`, `%`) calling `parse_unary()`.
     fn parse_multiplicative(&mut self) -> DqlResult<Expr> {
         let mut expr = self.parse_unary()?;
+        let mut count = 0usize;
         loop {
             let location = self.current().location;
             if self.eat(TokenMatcher::Star) {
+                self.check_chain_len(count)?;
+                count += 1;
                 let right = self.parse_unary()?;
                 expr = make_binary(expr, BinaryOperator::Mul, right, location);
             } else if self.eat(TokenMatcher::Slash) {
+                self.check_chain_len(count)?;
+                count += 1;
                 let right = self.parse_unary()?;
                 expr = make_binary(expr, BinaryOperator::Div, right, location);
             } else if self.eat(TokenMatcher::Percent) {
+                self.check_chain_len(count)?;
+                count += 1;
                 let right = self.parse_unary()?;
                 expr = make_binary(expr, BinaryOperator::Mod, right, location);
             } else {
@@ -1600,38 +1786,52 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> DqlResult<Expr> {
-        let location = self.current().location;
-        if self.eat(TokenMatcher::Plus) {
-            let expr = self.parse_unary()?;
-            Ok(Expr::Unary(UnaryExpr {
-                node_type: AstNodeType::UnaryOp,
-                location,
-                op: UnaryOperator::Plus,
-                expr: Box::new(expr),
-            }))
-        } else if self.eat(TokenMatcher::Minus) {
-            let expr = self.parse_unary()?;
-            Ok(Expr::Unary(UnaryExpr {
-                node_type: AstNodeType::UnaryOp,
-                location,
-                op: UnaryOperator::Minus,
-                expr: Box::new(expr),
-            }))
-        } else {
-            self.parse_postfix()
+        let mut ops: Vec<(UnaryOperator, SourceLocation)> = Vec::new();
+        loop {
+            let location = self.current().location;
+            let op = if self.eat(TokenMatcher::Plus) {
+                UnaryOperator::Plus
+            } else if self.eat(TokenMatcher::Minus) {
+                UnaryOperator::Minus
+            } else {
+                break;
+            };
+            if self.depth + ops.len() >= MAX_PARSE_DEPTH {
+                return Err(dql_err!(
+                    ErrorCode::StatementTooComplex,
+                    "parser::depth",
+                    "expression or query nesting depth exceeds limit ({})",
+                    MAX_PARSE_DEPTH
+                ));
+            }
+            ops.push((op, location));
         }
+        let mut expr = self.parse_postfix()?;
+        for (op, location) in ops.into_iter().rev() {
+            expr = Expr::Unary(UnaryExpr {
+                node_type: AstNodeType::UnaryOp,
+                location,
+                op,
+                expr: Box::new(expr),
+            });
+        }
+        Ok(expr)
     }
 
     fn parse_postfix(&mut self) -> DqlResult<Expr> {
         let mut expr = self.parse_primary()?;
+        let mut count = 0usize;
         while self.eat(TokenMatcher::Cast) {
+            self.check_chain_len(count)?;
+            count += 1;
             let location = self.previous().location;
-            let data_type = self.parse_data_type()?;
+            let (data_type, max_len) = self.parse_data_type_with_len()?;
             expr = Expr::Cast(CastExpr {
                 node_type: AstNodeType::CastExpr,
                 location,
                 expr: Box::new(expr),
                 data_type,
+                max_len,
             });
         }
         Ok(expr)
@@ -1710,8 +1910,18 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Default)
             }
-            TokenKind::Keyword(Keyword::Case) => self.parse_case_expr(),
-            TokenKind::Keyword(Keyword::Cast) => self.parse_cast_expr(),
+            TokenKind::Keyword(Keyword::Case) => {
+                self.enter_depth()?;
+                let res = self.parse_case_expr();
+                self.leave_depth();
+                res
+            }
+            TokenKind::Keyword(Keyword::Cast) => {
+                self.enter_depth()?;
+                let res = self.parse_cast_expr();
+                self.leave_depth();
+                res
+            }
             TokenKind::Keyword(Keyword::Exists) => {
                 self.advance();
                 self.parse_exists_tail(token.location, false)
@@ -1732,6 +1942,14 @@ impl Parser {
                     parts: vec!["excluded".to_string(), col],
                 }))
             }
+            TokenKind::Keyword(Keyword::If)
+                if self
+                    .peek_token(1)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::LParen)) =>
+            {
+                self.advance();
+                self.parse_func_call_args("IF".to_string(), token.location)
+            }
             TokenKind::Keyword(Keyword::Left) | TokenKind::Keyword(Keyword::Right)
                 if self
                     .peek_token(1)
@@ -1748,20 +1966,27 @@ impl Parser {
             TokenKind::LBracket => self.parse_vector_literal(),
             TokenKind::Identifier(_) => self.parse_identifier_expr(),
             TokenKind::LParen => {
+                self.enter_depth()?;
                 self.advance();
-                if self.matches_keyword(Keyword::Select) || self.matches_keyword(Keyword::With) {
-                    let select = self.parse_select()?;
-                    self.expect(TokenMatcher::RParen)?;
-                    Ok(Expr::Subquery(SubqueryExpr {
-                        node_type: AstNodeType::SubqueryExpr,
-                        location: token.location,
-                        query: Box::new(select),
-                    }))
+                let res = if self.matches_keyword(Keyword::Select)
+                    || self.matches_keyword(Keyword::With)
+                {
+                    self.parse_select().and_then(|select| {
+                        self.expect(TokenMatcher::RParen)?;
+                        Ok(Expr::Subquery(SubqueryExpr {
+                            node_type: AstNodeType::SubqueryExpr,
+                            location: token.location,
+                            query: Box::new(select),
+                        }))
+                    })
                 } else {
-                    let expr = self.parse_expr()?;
-                    self.expect(TokenMatcher::RParen)?;
-                    Ok(expr)
-                }
+                    self.parse_expr().and_then(|expr| {
+                        self.expect(TokenMatcher::RParen)?;
+                        Ok(expr)
+                    })
+                };
+                self.leave_depth();
+                res
             }
             _ => Err(self.error("unexpected token in expression")),
         }
@@ -1806,13 +2031,14 @@ impl Parser {
         self.expect(TokenMatcher::LParen)?;
         let expr = self.parse_expr()?;
         self.expect_keyword(Keyword::As)?;
-        let data_type = self.parse_data_type()?;
+        let (data_type, max_len) = self.parse_data_type_with_len()?;
         self.expect(TokenMatcher::RParen)?;
         Ok(Expr::Cast(CastExpr {
             node_type: AstNodeType::CastExpr,
             location,
             expr: Box::new(expr),
             data_type,
+            max_len,
         }))
     }
 
@@ -1896,6 +2122,17 @@ impl Parser {
     }
 
     fn parse_func_call_args(&mut self, name: String, location: SourceLocation) -> DqlResult<Expr> {
+        self.enter_depth()?;
+        let res = self.parse_func_call_args_inner(name, location);
+        self.leave_depth();
+        res
+    }
+
+    fn parse_func_call_args_inner(
+        &mut self,
+        name: String,
+        location: SourceLocation,
+    ) -> DqlResult<Expr> {
         self.expect(TokenMatcher::LParen)?;
         let mut distinct = false;
         let args = if self.matches(TokenMatcher::RParen) {

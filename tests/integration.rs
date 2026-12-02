@@ -347,10 +347,17 @@ fn mvcc_isolation_savepoints_write_conflicts_and_vacuum() {
     );
 
     // Concurrent write conflict: s2 cannot update k=1 while s1 holds row lock!
+    // Wrap in a SAVEPOINT so we can verify PostgreSQL abort-on-error (25P02) and recover cleanly.
+    s2.execute("SAVEPOINT sp_conflict;").unwrap();
     let conflict = s2
         .execute("UPDATE kv SET v = 999 WHERE k = 1;")
         .unwrap_err();
     assert_eq!(conflict.error_code, ErrorCode::SerializationConflict);
+    // Subsequent command inside the aborted txn must fail with 25P02 until ROLLBACK [TO SAVEPOINT].
+    let aborted_err = s2.execute("SELECT v FROM kv WHERE k = 1;").unwrap_err();
+    assert_eq!(aborted_err.error_code, ErrorCode::InFailedTransaction);
+    assert_eq!(aborted_err.sqlstate(), "25P02");
+    s2.execute("ROLLBACK TO SAVEPOINT sp_conflict;").unwrap();
 
     // s1 commits
     s1.execute("COMMIT;").unwrap();

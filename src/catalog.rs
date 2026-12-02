@@ -17,6 +17,7 @@ use crate::{
 const CATALOG_MAGIC_V1: u32 = 0xDACA_0002;
 const CATALOG_MAGIC_V2: u32 = 0xDACA_0003;
 const CATALOG_MAGIC_V3: u32 = 0xDACA_0004;
+const CATALOG_MAGIC_V4: u32 = 0xDACA_0005;
 const SYS_USERS_TABLE_ID: u32 = 0xFFFF_0001;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +32,10 @@ pub struct ColumnSchema {
     pub is_unique: bool,
     pub is_serial: bool,
     pub check_expr: Option<Expr>,
+    /// Evaluated default value for rows created before `ALTER TABLE ADD COLUMN` (schema evolution).
+    pub missing_default: Option<ScalarValue>,
+    /// Declared character length limit for `VARCHAR(n)` / `CHAR(n)` columns.
+    pub max_len: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -323,6 +328,43 @@ impl Catalog {
         }
     }
 
+    pub fn set_table_pages(&mut self, table_id: u32, pages: Vec<u32>) {
+        if let Some(table) = self.lookup_table_mut(table_id) {
+            table.pages = pages;
+            table.stats.page_count = table.pages.len() as u64;
+        }
+    }
+
+    pub fn remove_table_page(&mut self, table_id: u32, page_id: u32) {
+        if let Some(table) = self.lookup_table_mut(table_id) {
+            table.pages.retain(|&p| p != page_id);
+            table.stats.page_count = table.pages.len() as u64;
+        }
+    }
+
+    pub fn all_used_pages(&self) -> HashSet<u32> {
+        let mut used = HashSet::new();
+        for table in self.user_tables() {
+            for &pid in &table.pages {
+                used.insert(pid);
+            }
+        }
+        used
+    }
+
+    pub fn set_column_missing_default(
+        &mut self,
+        table_id: u32,
+        column_id: u32,
+        missing_default: Option<ScalarValue>,
+    ) {
+        if let Some(table) = self.lookup_table_mut(table_id)
+            && let Some(col) = table.columns.iter_mut().find(|c| c.column_id == column_id)
+        {
+            col.missing_default = missing_default;
+        }
+    }
+
     /// Return all `(child_table, foreign_key)` pairs whose `ref_table_id == parent_table_id`.
     pub fn referencing_foreign_keys(
         &self,
@@ -610,7 +652,7 @@ impl Catalog {
 
     fn encode_binary(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1024);
-        out.extend_from_slice(&CATALOG_MAGIC_V3.to_le_bytes());
+        out.extend_from_slice(&CATALOG_MAGIC_V4.to_le_bytes());
         out.extend_from_slice(&self.next_table_id.to_le_bytes());
         out.extend_from_slice(&self.next_index_id.to_le_bytes());
 
@@ -635,6 +677,21 @@ impl Catalog {
                 out.push(u8::from(c.is_serial));
                 encode_opt_expr(c.default_value.as_ref(), &mut out);
                 encode_opt_expr(c.check_expr.as_ref(), &mut out);
+                // Catalog v4: VARCHAR(n) max_len & ADD COLUMN missing_default
+                match c.max_len {
+                    Some(n) => {
+                        out.push(1);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    None => out.push(0),
+                }
+                match &c.missing_default {
+                    Some(val) => {
+                        out.push(1);
+                        val.encode_binary(&mut out);
+                    }
+                    None => out.push(0),
+                }
             }
             out.extend_from_slice(&(t.pages.len() as u32).to_le_bytes());
             for &pid in &t.pages {
@@ -691,7 +748,7 @@ impl Catalog {
             out.extend_from_slice(&seq.owned_by_column_id.to_le_bytes());
         }
 
-        // Catalog v3: persisted users & SCRAM-SHA-256 verifiers
+        // Catalog v3+: persisted users & SCRAM-SHA-256 verifiers
         out.extend_from_slice(&(self.users.len() as u32).to_le_bytes());
         for u in self.users.values() {
             encode_str(&u.username, &mut out);
@@ -747,6 +804,7 @@ impl Catalog {
             CATALOG_MAGIC_V1 => 1u8,
             CATALOG_MAGIC_V2 => 2u8,
             CATALOG_MAGIC_V3 => 3u8,
+            CATALOG_MAGIC_V4 => 4u8,
             _ => {
                 return Err(dql_err!(
                     ErrorCode::CatalogError,
@@ -757,6 +815,7 @@ impl Catalog {
             }
         };
         let is_v2 = version >= 2;
+        let is_v4 = version >= 4;
         let mut catalog = Self::bootstrap();
         let saved_next_table = read_u32(body, &mut cursor)?;
         let saved_next_index = read_u32(body, &mut cursor)?;
@@ -790,6 +849,23 @@ impl Catalog {
                 } else {
                     (false, None, None)
                 };
+                let (max_len, missing_default) = if is_v4 {
+                    let ml = if read_u8(body, &mut cursor)? != 0 {
+                        Some(read_u32(body, &mut cursor)?)
+                    } else {
+                        None
+                    };
+                    let md = if read_u8(body, &mut cursor)? != 0 {
+                        let (val, used) = ScalarValue::decode_binary(&body[cursor..])?;
+                        cursor += used;
+                        Some(val)
+                    } else {
+                        None
+                    };
+                    (ml, md)
+                } else {
+                    (None, None)
+                };
                 columns.push(ColumnSchema {
                     column_id,
                     name: col_name,
@@ -801,6 +877,8 @@ impl Catalog {
                     is_unique,
                     is_serial,
                     check_expr,
+                    missing_default,
+                    max_len,
                 });
             }
             let page_count = read_u32(body, &mut cursor)? as usize;
@@ -1017,9 +1095,9 @@ impl Catalog {
                 let key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
                 let removed = self.tables_by_name.remove(&key).ok_or_else(|| {
                     dql_err!(
-                        ErrorCode::NotFound,
+                        ErrorCode::UndefinedTable,
                         "catalog::drop_table",
-                        "table {}.{} not found",
+                        "table {}.{} does not exist",
                         key.0,
                         key.1
                     )
@@ -1081,7 +1159,7 @@ impl Catalog {
                     }
                     let mut tbl = self.tables_by_name.remove(&key).ok_or_else(|| {
                         dql_err!(
-                            ErrorCode::NotFound,
+                            ErrorCode::UndefinedTable,
                             "catalog::alter_table",
                             "table {}.{} does not exist",
                             key.0,
@@ -1097,7 +1175,7 @@ impl Catalog {
 
                 let schema_ref = self.tables_by_name.get_mut(&key).ok_or_else(|| {
                     dql_err!(
-                        ErrorCode::NotFound,
+                        ErrorCode::UndefinedTable,
                         "catalog::alter_table",
                         "table {}.{} does not exist",
                         key.0,
@@ -1137,6 +1215,8 @@ impl Catalog {
                             is_unique: def.is_unique,
                             is_serial: def.is_serial,
                             check_expr: def.check_expr,
+                            missing_default: None,
+                            max_len: def.max_len,
                         });
                     }
                     AlterTableAction::DropColumn(column_name) => {
@@ -1590,6 +1670,8 @@ fn system_column(column_id: u32, name: &str, data_type: DataType, nullable: bool
         is_unique: false,
         is_serial: false,
         check_expr: None,
+        missing_default: None,
+        max_len: None,
     }
 }
 
@@ -1625,6 +1707,8 @@ mod tests {
                         is_unique: true,
                         is_serial: false,
                         check_expr: None,
+                        missing_default: None,
+                        max_len: None,
                     },
                     ColumnSchema {
                         column_id: 2,
@@ -1637,6 +1721,8 @@ mod tests {
                         is_unique: true,
                         is_serial: false,
                         check_expr: None,
+                        missing_default: None,
+                        max_len: None,
                     },
                 ],
             )

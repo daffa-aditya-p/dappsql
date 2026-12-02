@@ -61,12 +61,10 @@ impl Ord for MergeHeapEntry {
             .zip(other.record.keys.iter())
             .zip(self.directions.iter())
         {
-            let ord = a.total_cmp(b, nulls_first).unwrap_or(Ordering::Equal);
-            if ord != Ordering::Equal {
-                let directed = match dir {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                };
+            let directed = a
+                .compare_directed(b, dir == SortDirection::Desc, nulls_first)
+                .unwrap_or(Ordering::Equal);
+            if directed != Ordering::Equal {
                 return directed.reverse();
             }
         }

@@ -23,6 +23,10 @@ pub trait PageStore: Send + Sync {
         Ok(())
     }
     fn all_page_ids(&self) -> Vec<u32>;
+    /// Shrink the backing page file/map down to `new_page_count` pages (1..=new_page_count).
+    fn truncate_pages(&self, _new_page_count: u32) -> DqlResult<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -100,6 +104,20 @@ impl PageStore for MemoryPageStore {
         ids.sort_unstable();
         ids
     }
+
+    fn truncate_pages(&self, new_page_count: u32) -> DqlResult<()> {
+        let mut guard = self.pages.write().map_err(|_| {
+            dql_err!(
+                ErrorCode::Internal,
+                "memory_page_store::truncate_pages",
+                "lock poisoned"
+            )
+        })?;
+        guard.retain(|&pid, _| pid <= new_page_count);
+        self.next_page_id
+            .store(new_page_count + 1, Ordering::Release);
+        Ok(())
+    }
 }
 
 /// Polymorphic page store so `Database` can run transparently on disk or in-memory.
@@ -142,6 +160,13 @@ impl PageStore for AnyPageStore {
         match self {
             Self::Memory(m) => m.all_page_ids(),
             Self::Disk(d) => d.all_page_ids(),
+        }
+    }
+
+    fn truncate_pages(&self, new_page_count: u32) -> DqlResult<()> {
+        match self {
+            Self::Memory(m) => m.truncate_pages(new_page_count),
+            Self::Disk(d) => d.truncate_pages(new_page_count),
         }
     }
 }
@@ -278,6 +303,38 @@ impl<S: PageStore> BufferPool<S> {
         let frame = self.frames[slot_idx].as_mut().unwrap();
         frame.pin_count = frame.pin_count.saturating_sub(1);
         res.map(Some)
+    }
+
+    /// Recovery-safe page loader: treats all-zero sparse holes on disk as non-existent (`Ok(None)`)
+    /// while preserving full CRC32C checks for all non-zero pages.
+    pub fn load_page_for_recovery(&mut self, page_id: u32) -> DqlResult<Option<u64>> {
+        self.tick += 1;
+        if let Some(&slot_idx) = self.page_table.get(&page_id) {
+            self.stats.hits += 1;
+            let frame = self.frames[slot_idx].as_mut().unwrap();
+            frame.history.record(self.tick);
+            return Ok(Some(frame.page.lsn()));
+        }
+        self.stats.misses += 1;
+        let Some(bytes) = self.store.load(page_id)? else {
+            return Ok(None);
+        };
+        if bytes.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        let page = SlottedPage::from_bytes(bytes)?;
+        let lsn = page.lsn();
+        let slot_idx = self.acquire_frame_slot()?;
+        self.frames[slot_idx] = Some(Frame {
+            page_id,
+            page,
+            pin_count: 0,
+            dirty: false,
+            rec_lsn: 0,
+            history: AccessHistory::new(self.lru_k, self.tick),
+        });
+        self.page_table.insert(page_id, slot_idx);
+        Ok(Some(lsn))
     }
 
     pub fn with_page_mut<F, T>(&mut self, page_id: u32, op: F) -> DqlResult<T>

@@ -36,6 +36,7 @@ pub enum BoundExpr {
     Cast {
         expr: Box<BoundExpr>,
         data_type: DataType,
+        max_len: Option<u32>,
     },
     Between {
         expr: Box<BoundExpr>,
@@ -206,6 +207,7 @@ pub enum PhysicalPlan {
         right: Box<PhysicalPlan>,
         join_type: JoinType,
         condition: Option<TypedExpr>,
+        early_limit: Option<usize>,
         schema: Vec<OutputColumn>,
         estimated_rows: u64,
         cost: f64,
@@ -220,6 +222,7 @@ pub enum PhysicalPlan {
         left_keys: Vec<TypedExpr>,
         right_keys: Vec<TypedExpr>,
         residual_condition: Option<TypedExpr>,
+        early_limit: Option<usize>,
         schema: Vec<OutputColumn>,
         estimated_rows: u64,
         cost: f64,
@@ -404,12 +407,30 @@ impl<'a> QueryPlanner<'a> {
             self.ctes.push((cte.name.to_ascii_lowercase(), cte_plan));
         }
 
-        let plan = self.plan_select_core(select).map(prune_projections);
+        let plan = self
+            .plan_select_core(select)
+            .map(prune_projections)
+            .map(push_limit_hints);
         self.ctes.truncate(saved_cte_len);
         plan
     }
 
     fn plan_select_core(&mut self, select: &SelectStmt) -> DqlResult<PhysicalPlan> {
+        if select.from.is_none()
+            && select.projection.iter().any(|item| {
+                matches!(
+                    item,
+                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+                )
+            })
+        {
+            return Err(dql_err!(
+                ErrorCode::ParseError,
+                "planner::select",
+                "SELECT * with no tables specified is not valid"
+            ));
+        }
+
         // 1. Build FROM + JOIN tree
         let mut plan = if let Some(from) = &select.from {
             self.plan_from(from)?
@@ -1061,7 +1082,7 @@ impl<'a> QueryPlanner<'a> {
                 None
             };
 
-            plan = self.plan_join(plan, right, join.join_type, bound_cond, combined_schema);
+            plan = self.plan_join(plan, right, join.join_type, bound_cond, combined_schema)?;
         }
         Ok(plan)
     }
@@ -1113,9 +1134,9 @@ impl<'a> QueryPlanner<'a> {
                     .lookup_table(&schema_name, &table_name)
                     .ok_or_else(|| {
                         dql_err!(
-                            ErrorCode::NotFound,
+                            ErrorCode::UndefinedTable,
                             "planner::lookup_table",
-                            "table {}.{} not found",
+                            "relation \"{}.{}\" does not exist",
                             schema_name,
                             table_name
                         )
@@ -1150,12 +1171,12 @@ impl<'a> QueryPlanner<'a> {
 
     fn plan_join(
         &self,
-        left: PhysicalPlan,
-        right: PhysicalPlan,
+        mut left: PhysicalPlan,
+        mut right: PhysicalPlan,
         join_type: JoinType,
         condition: Option<TypedExpr>,
         mut combined_schema: Vec<OutputColumn>,
-    ) -> PhysicalPlan {
+    ) -> DqlResult<PhysicalPlan> {
         let left_len = left.schema().len();
         // Adjust nullability for outer joins.
         match join_type {
@@ -1177,34 +1198,68 @@ impl<'a> QueryPlanner<'a> {
             _ => {}
         }
 
-        let left_rows = left.estimated_rows().max(1);
-        let right_rows = right.estimated_rows().max(1);
-        let est_rows = match join_type {
-            JoinType::Cross => left_rows.saturating_mul(right_rows),
-            _ => ((left_rows.saturating_mul(right_rows)) / 10).max(1),
-        };
-
         if let Some(cond) = condition {
-            let conjuncts = split_conjuncts(cond.clone());
+            let conjuncts = split_conjuncts(cond);
             let mut left_keys = Vec::new();
             let mut right_keys = Vec::new();
+            let mut left_push = Vec::new();
+            let mut right_push = Vec::new();
             let mut residuals = Vec::new();
 
             for part in conjuncts {
                 if let Some((lk, rk)) = extract_equi_join_pair(&part, left_len) {
                     left_keys.push(lk);
                     right_keys.push(rk);
+                    continue;
+                }
+                // T10: Push single-side ON conjuncts down to base scans (enables B+Tree IndexScan
+                // and drastically shrinks hash-join build tables!) while preserving OUTER JOIN semantics:
+                //   INNER/CROSS: safe to push both left-only and right-only ON predicates
+                //   LEFT JOIN:   safe to push right-only ON predicates (never discard unmatched left rows)
+                //   RIGHT JOIN:  safe to push left-only ON predicates (never discard unmatched right rows)
+                //   FULL JOIN:   keep in residuals
+                let refs = collect_column_refs(&part.expr);
+                let all_left = !refs.is_empty() && refs.iter().all(|&c| c < left_len);
+                let all_right = !refs.is_empty() && refs.iter().all(|&c| c >= left_len);
+                if all_left
+                    && matches!(
+                        join_type,
+                        JoinType::Inner | JoinType::Cross | JoinType::Right
+                    )
+                {
+                    left_push.push(part);
+                } else if all_right
+                    && matches!(
+                        join_type,
+                        JoinType::Inner | JoinType::Cross | JoinType::Left
+                    )
+                {
+                    right_push.push(shift_typed_expr(&part, -(left_len as isize)));
                 } else {
                     residuals.push(part);
                 }
             }
+
+            for pred in left_push {
+                left = self.push_or_attach_filter(left, pred)?;
+            }
+            for pred in right_push {
+                right = self.push_or_attach_filter(right, pred)?;
+            }
+
+            let left_rows = left.estimated_rows().max(1);
+            let right_rows = right.estimated_rows().max(1);
+            let est_rows = match join_type {
+                JoinType::Cross => left_rows.saturating_mul(right_rows),
+                _ => ((left_rows.saturating_mul(right_rows)) / 10).max(1),
+            };
 
             if !left_keys.is_empty() && join_type != JoinType::Cross {
                 // Build hash table on smaller side — without swapping output schema or key vectors!
                 let build_left = left_rows <= right_rows;
                 let cost = left.cost() + right.cost() + (left_rows + right_rows) as f64 * 1.2;
                 let residual_condition = combine_conjuncts(residuals);
-                return PhysicalPlan::HashJoin {
+                return Ok(PhysicalPlan::HashJoin {
                     left: Box::new(left),
                     right: Box::new(right),
                     join_type,
@@ -1212,6 +1267,7 @@ impl<'a> QueryPlanner<'a> {
                     left_keys,
                     right_keys,
                     residual_condition,
+                    early_limit: None,
                     schema: combined_schema,
                     estimated_rows: est_rows,
                     cost,
@@ -1219,33 +1275,42 @@ impl<'a> QueryPlanner<'a> {
                         "equi-join using hash table built on {} side",
                         if build_left { "left" } else { "right" }
                     ),
-                };
+                });
             }
 
+            let residual_condition = combine_conjuncts(residuals);
             let cost = left.cost() + right.cost() + (left_rows as f64 * right_rows as f64);
-            return PhysicalPlan::NestedLoopJoin {
+            return Ok(PhysicalPlan::NestedLoopJoin {
                 left: Box::new(left),
                 right: Box::new(right),
                 join_type,
-                condition: Some(cond),
+                condition: residual_condition,
+                early_limit: None,
                 schema: combined_schema,
                 estimated_rows: est_rows,
                 cost,
                 reason: "non-equi join condition".to_string(),
-            };
+            });
         }
 
+        let left_rows = left.estimated_rows().max(1);
+        let right_rows = right.estimated_rows().max(1);
+        let est_rows = match join_type {
+            JoinType::Cross => left_rows.saturating_mul(right_rows),
+            _ => ((left_rows.saturating_mul(right_rows)) / 10).max(1),
+        };
         let cost = left.cost() + right.cost() + (left_rows as f64 * right_rows as f64);
-        PhysicalPlan::NestedLoopJoin {
+        Ok(PhysicalPlan::NestedLoopJoin {
             left: Box::new(left),
             right: Box::new(right),
             join_type,
             condition: None,
+            early_limit: None,
             schema: combined_schema,
             estimated_rows: est_rows,
             cost,
             reason: "cross join".to_string(),
-        }
+        })
     }
 
     /// Push filter predicates down to base scans (even through INNER/LEFT joins) and convert
@@ -1339,6 +1404,7 @@ impl<'a> QueryPlanner<'a> {
                 left_keys,
                 right_keys,
                 residual_condition,
+                early_limit,
                 schema,
                 estimated_rows,
                 cost,
@@ -1352,15 +1418,17 @@ impl<'a> QueryPlanner<'a> {
                 // Pushdown into left side is valid for INNER and LEFT joins.
                 if all_left && matches!(join_type, JoinType::Inner | JoinType::Left) {
                     let new_left = self.push_or_attach_filter(*left, predicate)?;
+                    let new_build_left = new_left.estimated_rows() <= right.estimated_rows();
                     let new_cost = new_left.cost() + right.cost() + estimated_rows as f64;
                     return Ok(PhysicalPlan::HashJoin {
                         left: Box::new(new_left),
                         right,
                         join_type,
-                        build_left,
+                        build_left: new_build_left,
                         left_keys,
                         right_keys,
                         residual_condition,
+                        early_limit,
                         schema,
                         estimated_rows: (estimated_rows / 2).max(1),
                         cost: new_cost,
@@ -1371,15 +1439,17 @@ impl<'a> QueryPlanner<'a> {
                 if all_right && matches!(join_type, JoinType::Inner | JoinType::Right) {
                     let shifted = shift_typed_expr(&predicate, -(left_len as isize));
                     let new_right = self.push_or_attach_filter(*right, shifted)?;
+                    let new_build_left = left.estimated_rows() <= new_right.estimated_rows();
                     let new_cost = left.cost() + new_right.cost() + estimated_rows as f64;
                     return Ok(PhysicalPlan::HashJoin {
                         left,
                         right: Box::new(new_right),
                         join_type,
-                        build_left,
+                        build_left: new_build_left,
                         left_keys,
                         right_keys,
                         residual_condition,
+                        early_limit,
                         schema,
                         estimated_rows: (estimated_rows / 2).max(1),
                         cost: new_cost,
@@ -1401,6 +1471,134 @@ impl<'a> QueryPlanner<'a> {
                         left_keys,
                         right_keys,
                         residual_condition,
+                        early_limit,
+                        schema,
+                        estimated_rows,
+                        cost,
+                        reason,
+                    }),
+                })
+            }
+            PhysicalPlan::NestedLoopJoin {
+                left,
+                right,
+                join_type,
+                condition,
+                early_limit,
+                schema,
+                estimated_rows,
+                cost,
+                reason,
+            } => {
+                let left_len = left.schema().len();
+                let refs = collect_column_refs(&predicate.expr);
+                let all_left = !refs.is_empty() && refs.iter().all(|&c| c < left_len);
+                let all_right = !refs.is_empty() && refs.iter().all(|&c| c >= left_len);
+
+                if all_left
+                    && matches!(
+                        join_type,
+                        JoinType::Inner | JoinType::Cross | JoinType::Left
+                    )
+                {
+                    let new_left = self.push_or_attach_filter(*left, predicate)?;
+                    let est = new_left
+                        .estimated_rows()
+                        .max(1)
+                        .saturating_mul(right.estimated_rows().max(1));
+                    let new_cost = new_left.cost() + right.cost() + est as f64;
+                    return Ok(PhysicalPlan::NestedLoopJoin {
+                        left: Box::new(new_left),
+                        right,
+                        join_type,
+                        condition,
+                        early_limit,
+                        schema,
+                        estimated_rows: est,
+                        cost: new_cost,
+                        reason,
+                    });
+                }
+                if all_right
+                    && matches!(
+                        join_type,
+                        JoinType::Inner | JoinType::Cross | JoinType::Right
+                    )
+                {
+                    let shifted = shift_typed_expr(&predicate, -(left_len as isize));
+                    let new_right = self.push_or_attach_filter(*right, shifted)?;
+                    let est = left
+                        .estimated_rows()
+                        .max(1)
+                        .saturating_mul(new_right.estimated_rows().max(1));
+                    let new_cost = left.cost() + new_right.cost() + est as f64;
+                    return Ok(PhysicalPlan::NestedLoopJoin {
+                        left,
+                        right: Box::new(new_right),
+                        join_type,
+                        condition,
+                        early_limit,
+                        schema,
+                        estimated_rows: est,
+                        cost: new_cost,
+                        reason,
+                    });
+                }
+                // Cross-side WHERE predicate on INNER/CROSS join:
+                // Upgrade to HashJoin if equi-join, otherwise fold directly into NLJ condition
+                // so streaming aggregation / early-limit can evaluate it in O(1) memory!
+                if matches!(join_type, JoinType::Inner | JoinType::Cross) {
+                    if let Some((lk, rk)) = extract_equi_join_pair(&predicate, left_len) {
+                        let left_rows = left.estimated_rows().max(1);
+                        let right_rows = right.estimated_rows().max(1);
+                        let build_left = left_rows <= right_rows;
+                        let est = ((left_rows.saturating_mul(right_rows)) / 10).max(1);
+                        let hj_cost =
+                            left.cost() + right.cost() + (left_rows + right_rows) as f64 * 1.2;
+                        return Ok(PhysicalPlan::HashJoin {
+                            left,
+                            right,
+                            join_type: JoinType::Inner,
+                            build_left,
+                            left_keys: vec![lk],
+                            right_keys: vec![rk],
+                            residual_condition: condition,
+                            early_limit,
+                            schema,
+                            estimated_rows: est,
+                            cost: hj_cost,
+                            reason: format!(
+                                "equi-join promoted from WHERE (build={})",
+                                if build_left { "left" } else { "right" }
+                            ),
+                        });
+                    }
+                    let merged = merge_predicates(condition, predicate);
+                    return Ok(PhysicalPlan::NestedLoopJoin {
+                        left,
+                        right,
+                        join_type: JoinType::Inner,
+                        condition: Some(merged),
+                        early_limit,
+                        schema,
+                        estimated_rows: (estimated_rows / 4).max(1),
+                        cost,
+                        reason: "non-equi join with pushed WHERE predicate".to_string(),
+                    });
+                }
+
+                let rows = (estimated_rows / 2).max(1);
+                Ok(PhysicalPlan::Filter {
+                    schema: schema.clone(),
+                    estimated_rows: rows,
+                    cost: cost + rows as f64,
+                    predicate,
+                    input: Box::new(PhysicalPlan::NestedLoopJoin {
+                        left,
+                        right,
+                        join_type,
+                        condition,
+                        early_limit,
                         schema,
                         estimated_rows,
                         cost,
@@ -1734,8 +1932,25 @@ impl<'a> QueryPlanner<'a> {
                 })
             }
             Expr::Binary(bin) => {
-                let left = self.bind_expr(&bin.left, schema)?;
-                let right = self.bind_expr(&bin.right, schema)?;
+                let mut left = self.bind_expr(&bin.left, schema)?;
+                let mut right = self.bind_expr(&bin.right, schema)?;
+                // T6: Coerce untyped string literals to the peer column/expression type in comparisons
+                // (PostgreSQL-compatible: e.g. `WHERE d = '2024-01-31'`, `WHERE id = '1'`).
+                if matches!(
+                    bin.op,
+                    BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::Lte
+                        | BinaryOperator::Gt
+                        | BinaryOperator::Gte
+                ) {
+                    if is_text_literal(&right) && left.data_type != DataType::Text {
+                        right = coerce_text_literal(right, &left.data_type)?;
+                    } else if is_text_literal(&left) && right.data_type != DataType::Text {
+                        left = coerce_text_literal(left, &right.data_type)?;
+                    }
+                }
                 let data_type = match bin.op {
                     BinaryOperator::Add
                     | BinaryOperator::Sub
@@ -1794,6 +2009,7 @@ impl<'a> QueryPlanner<'a> {
                     expr: BoundExpr::Cast {
                         expr: Box::new(inner.expr),
                         data_type: cast.data_type.clone(),
+                        max_len: cast.max_len,
                     },
                     data_type: cast.data_type.clone(),
                     nullable: inner.nullable,
@@ -1801,8 +2017,16 @@ impl<'a> QueryPlanner<'a> {
             }
             Expr::Between(b) => {
                 let e = self.bind_expr(&b.expr, schema)?;
-                let l = self.bind_expr(&b.low, schema)?;
-                let h = self.bind_expr(&b.high, schema)?;
+                let mut l = self.bind_expr(&b.low, schema)?;
+                let mut h = self.bind_expr(&b.high, schema)?;
+                if e.data_type != DataType::Text {
+                    if is_text_literal(&l) {
+                        l = coerce_text_literal(l, &e.data_type)?;
+                    }
+                    if is_text_literal(&h) {
+                        h = coerce_text_literal(h, &e.data_type)?;
+                    }
+                }
                 Ok(TypedExpr {
                     expr: BoundExpr::Between {
                         expr: Box::new(e.expr),
@@ -1820,7 +2044,11 @@ impl<'a> QueryPlanner<'a> {
                     InListSource::ExprList(items) => {
                         let mut list = Vec::with_capacity(items.len());
                         for item in items {
-                            list.push(self.bind_expr(item, schema)?.expr);
+                            let mut bound_item = self.bind_expr(item, schema)?;
+                            if e.data_type != DataType::Text && is_text_literal(&bound_item) {
+                                bound_item = coerce_text_literal(bound_item, &e.data_type)?;
+                            }
+                            list.push(bound_item.expr);
                         }
                         Ok(TypedExpr {
                             expr: BoundExpr::InList {
@@ -2193,6 +2421,7 @@ impl<'a> QueryPlanner<'a> {
                     expr: BoundExpr::Cast {
                         expr: Box::new(inner.expr),
                         data_type: c.data_type.clone(),
+                        max_len: c.max_len,
                     },
                     data_type: c.data_type.clone(),
                     nullable: inner.nullable,
@@ -2652,6 +2881,7 @@ impl<'a> QueryPlanner<'a> {
                     expr: BoundExpr::Cast {
                         expr: Box::new(inner.expr),
                         data_type: c.data_type.clone(),
+                        max_len: c.max_len,
                     },
                     data_type: c.data_type.clone(),
                     nullable: inner.nullable,
@@ -2860,6 +3090,7 @@ impl<'a> QueryPlanner<'a> {
                     expr: BoundExpr::Cast {
                         expr: Box::new(inner.expr),
                         data_type: c.data_type.clone(),
+                        max_len: c.max_len,
                     },
                     data_type: c.data_type.clone(),
                     nullable: inner.nullable,
@@ -2883,15 +3114,27 @@ impl<'a> QueryPlanner<'a> {
         extended_exprs: &mut Vec<TypedExpr>,
         extended_schema: &mut Vec<OutputColumn>,
     ) -> DqlResult<TypedExpr> {
-        // 1. Positional `ORDER BY 1`
-        if let Expr::Literal(LiteralExpr {
-            value: ScalarValue::Int64(pos),
-            ..
-        }) = expr
-            && *pos >= 1
-            && (*pos as usize) <= proj_schema.len()
+        // 1. Positional `ORDER BY 1`, `ORDER BY 2 DESC, 1` (handles both Int32 and Int64 literals!)
+        if let Expr::Literal(LiteralExpr { value, .. }) = expr
+            && matches!(
+                value,
+                ScalarValue::Int8(_)
+                    | ScalarValue::Int16(_)
+                    | ScalarValue::Int32(_)
+                    | ScalarValue::Int64(_)
+            )
+            && let Some(pos) = value.as_i64()
         {
-            let idx = (*pos as usize) - 1;
+            if pos < 1 || (pos as usize) > proj_schema.len() {
+                return Err(dql_err!(
+                    ErrorCode::PlannerError,
+                    "planner::order_by",
+                    "ORDER BY position {} is not in select list (1..={})",
+                    pos,
+                    proj_schema.len()
+                ));
+            }
+            let idx = (pos as usize) - 1;
             return Ok(TypedExpr {
                 expr: BoundExpr::Column(idx),
                 data_type: proj_schema[idx].data_type.clone(),
@@ -2947,14 +3190,26 @@ impl<'a> QueryPlanner<'a> {
         extended_exprs: &mut Vec<TypedExpr>,
         extended_schema: &mut Vec<OutputColumn>,
     ) -> DqlResult<TypedExpr> {
-        if let Expr::Literal(LiteralExpr {
-            value: ScalarValue::Int64(pos),
-            ..
-        }) = expr
-            && *pos >= 1
-            && (*pos as usize) <= proj_schema.len()
+        if let Expr::Literal(LiteralExpr { value, .. }) = expr
+            && matches!(
+                value,
+                ScalarValue::Int8(_)
+                    | ScalarValue::Int16(_)
+                    | ScalarValue::Int32(_)
+                    | ScalarValue::Int64(_)
+            )
+            && let Some(pos) = value.as_i64()
         {
-            let idx = (*pos as usize) - 1;
+            if pos < 1 || (pos as usize) > proj_schema.len() {
+                return Err(dql_err!(
+                    ErrorCode::PlannerError,
+                    "planner::order_by",
+                    "ORDER BY position {} is not in select list (1..={})",
+                    pos,
+                    proj_schema.len()
+                ));
+            }
+            let idx = (pos as usize) - 1;
             return Ok(TypedExpr {
                 expr: BoundExpr::Column(idx),
                 data_type: proj_schema[idx].data_type.clone(),
@@ -3282,10 +3537,28 @@ fn expr_has_aggregate(expr: &Expr) -> bool {
     }
 }
 
+#[inline]
+fn is_text_literal(expr: &TypedExpr) -> bool {
+    matches!(expr.expr, BoundExpr::Literal(ScalarValue::Text(_)))
+}
+
+fn coerce_text_literal(typed: TypedExpr, target: &DataType) -> DqlResult<TypedExpr> {
+    if let BoundExpr::Literal(ScalarValue::Text(ref s)) = typed.expr {
+        let coerced = ScalarValue::Text(s.clone()).cast_to(target)?;
+        return Ok(TypedExpr {
+            expr: BoundExpr::Literal(coerced),
+            data_type: target.clone(),
+            nullable: false,
+        });
+    }
+    Ok(typed)
+}
+
 fn infer_func_return_type(name: &str, args: &[TypedExpr]) -> DqlResult<DataType> {
     match name {
+        "__LIKE_ESCAPE" | "__ILIKE_ESCAPE" => Ok(DataType::Bool),
         "COUNT" | "LENGTH" | "CHAR_LENGTH" | "EXTRACT" | "POSITION" | "STRPOS" | "NEXTVAL"
-        | "CURRVAL" | "SETVAL" => Ok(DataType::Int64),
+        | "CURRVAL" | "SETVAL" | "LAST_INSERT_ID" => Ok(DataType::Int64),
         "SUM" => Ok(args
             .first()
             .map(|a| {
@@ -3303,29 +3576,55 @@ fn infer_func_return_type(name: &str, args: &[TypedExpr]) -> DqlResult<DataType>
         } else {
             DataType::Float64
         }),
-        "SQRT" | "POWER" | "POW" | "LN" | "LOG" | "EXP" | "COSINE_SIMILARITY" | "L2_DISTANCE"
-        | "COSINE_DISTANCE" | "VECTOR_DISTANCE" => Ok(DataType::Float64),
-        "ROUND" | "FLOOR" | "CEIL" | "CEILING" => {
+        "SQRT" | "POWER" | "POW" | "LN" | "LOG" | "EXP" | "PI" | "COSINE_SIMILARITY"
+        | "L2_DISTANCE" | "COSINE_DISTANCE" | "VECTOR_DISTANCE" => Ok(DataType::Float64),
+        "ROUND" | "FLOOR" | "CEIL" | "CEILING" | "TRUNC" => {
             Ok(if args.first().is_some_and(|a| a.data_type.is_decimal()) {
                 DataType::Decimal(0, 0)
             } else {
                 DataType::Float64
             })
         }
+        "MOD" => {
+            let a = args
+                .first()
+                .map(|x| &x.data_type)
+                .unwrap_or(&DataType::Int64);
+            let b = args
+                .get(1)
+                .map(|x| &x.data_type)
+                .unwrap_or(&DataType::Int64);
+            Ok(DataType::promote_numeric(a, b))
+        }
+        "SIGN" => Ok(DataType::Int32),
         "ABS" | "MIN" | "MAX" | "NULLIF" => Ok(args
             .first()
             .map(|a| a.data_type.clone())
             .unwrap_or(DataType::Text)),
-        "COALESCE" | "IFNULL" => Ok(args
+        "IF" => {
+            if args.len() != 3 {
+                return Err(dql_err!(
+                    ErrorCode::PlannerError,
+                    "planner::func",
+                    "IF() requires exactly 3 arguments (condition, then_expr, else_expr)"
+                ));
+            }
+            let chosen = if !matches!(args[1].expr, BoundExpr::Literal(ScalarValue::Null)) {
+                &args[1].data_type
+            } else {
+                &args[2].data_type
+            };
+            Ok(chosen.clone())
+        }
+        "COALESCE" | "IFNULL" | "GREATEST" | "LEAST" => Ok(args
             .iter()
             .find(|a| !matches!(a.expr, BoundExpr::Literal(ScalarValue::Null)))
             .or_else(|| args.first())
             .map(|a| a.data_type.clone())
             .unwrap_or(DataType::Text)),
         "UPPER" | "LOWER" | "SUBSTR" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE"
-        | "CONCAT" | "LEFT" | "RIGHT" | "STRING_AGG" | "VERSION" | "CURRENT_USER" => {
-            Ok(DataType::Text)
-        }
+        | "CONCAT" | "CONCAT_WS" | "LEFT" | "RIGHT" | "REPEAT" | "REVERSE" | "LPAD" | "RPAD"
+        | "SPLIT_PART" | "STRING_AGG" | "VERSION" | "CURRENT_USER" => Ok(DataType::Text),
         "NOW" | "CURRENT_TIMESTAMP" => Ok(DataType::Timestamp),
         "CURRENT_DATE" => Ok(DataType::Date),
         _ => Err(dql_err!(
@@ -3869,9 +4168,14 @@ fn shift_bound_expr(expr: &BoundExpr, delta: isize) -> BoundExpr {
             distinct: *distinct,
             args: args.iter().map(|a| shift_bound_expr(a, delta)).collect(),
         },
-        BoundExpr::Cast { expr, data_type } => BoundExpr::Cast {
+        BoundExpr::Cast {
+            expr,
+            data_type,
+            max_len,
+        } => BoundExpr::Cast {
             expr: Box::new(shift_bound_expr(expr, delta)),
             data_type: data_type.clone(),
+            max_len: *max_len,
         },
         BoundExpr::Between {
             expr,
@@ -4111,6 +4415,7 @@ fn prune_plan(plan: PhysicalPlan, needed: &[bool]) -> (PhysicalPlan, Vec<Option<
             left_keys,
             right_keys,
             residual_condition,
+            early_limit,
             schema,
             estimated_rows,
             cost,
@@ -4161,6 +4466,7 @@ fn prune_plan(plan: PhysicalPlan, needed: &[bool]) -> (PhysicalPlan, Vec<Option<
                     left_keys: new_left_keys,
                     right_keys: new_right_keys,
                     residual_condition: new_residual,
+                    early_limit,
                     schema: new_schema,
                     estimated_rows,
                     cost,
@@ -4174,6 +4480,7 @@ fn prune_plan(plan: PhysicalPlan, needed: &[bool]) -> (PhysicalPlan, Vec<Option<
             right,
             join_type,
             condition,
+            early_limit,
             schema,
             estimated_rows,
             cost,
@@ -4207,6 +4514,7 @@ fn prune_plan(plan: PhysicalPlan, needed: &[bool]) -> (PhysicalPlan, Vec<Option<
                     right: Box::new(new_right),
                     join_type,
                     condition: new_cond,
+                    early_limit,
                     schema: new_schema,
                     estimated_rows,
                     cost,
@@ -4522,9 +4830,14 @@ fn remap_bound_expr(expr: &BoundExpr, remap: &[Option<usize>]) -> BoundExpr {
             distinct: *distinct,
             args: args.iter().map(|a| remap_bound_expr(a, remap)).collect(),
         },
-        BoundExpr::Cast { expr, data_type } => BoundExpr::Cast {
+        BoundExpr::Cast {
+            expr,
+            data_type,
+            max_len,
+        } => BoundExpr::Cast {
             expr: Box::new(remap_bound_expr(expr, remap)),
             data_type: data_type.clone(),
+            max_len: *max_len,
         },
         BoundExpr::Between {
             expr,
@@ -4888,9 +5201,14 @@ fn transform_expr_outer_refs<F: Fn(usize, usize, usize) -> BoundExpr>(
                 .map(|a| transform_expr_outer_refs(a, target_depth, f))
                 .collect(),
         },
-        BoundExpr::Cast { expr, data_type } => BoundExpr::Cast {
+        BoundExpr::Cast {
+            expr,
+            data_type,
+            max_len,
+        } => BoundExpr::Cast {
             expr: Box::new(transform_expr_outer_refs(expr, target_depth, f)),
             data_type: data_type.clone(),
+            max_len: *max_len,
         },
         BoundExpr::Between {
             expr,
@@ -5075,6 +5393,7 @@ fn transform_plan_outer_refs<F: Fn(usize, usize, usize) -> BoundExpr>(
             right,
             join_type,
             condition,
+            early_limit,
             schema,
             estimated_rows,
             cost,
@@ -5086,6 +5405,7 @@ fn transform_plan_outer_refs<F: Fn(usize, usize, usize) -> BoundExpr>(
             condition: condition
                 .as_ref()
                 .map(|c| transform_typed_outer_refs(c, target_depth, f)),
+            early_limit: *early_limit,
             schema: schema.clone(),
             estimated_rows: *estimated_rows,
             cost: *cost,
@@ -5099,6 +5419,7 @@ fn transform_plan_outer_refs<F: Fn(usize, usize, usize) -> BoundExpr>(
             left_keys,
             right_keys,
             residual_condition,
+            early_limit,
             schema,
             estimated_rows,
             cost,
@@ -5119,6 +5440,7 @@ fn transform_plan_outer_refs<F: Fn(usize, usize, usize) -> BoundExpr>(
             residual_condition: residual_condition
                 .as_ref()
                 .map(|c| transform_typed_outer_refs(c, target_depth, f)),
+            early_limit: *early_limit,
             schema: schema.clone(),
             estimated_rows: *estimated_rows,
             cost: *cost,
@@ -5929,6 +6251,230 @@ fn infer_expr_params(
     }
 }
 
+/// Push `LIMIT N OFFSET M` early-termination hints down through `Project` directly into
+/// `NestedLoopJoin` and `HashJoin` so queries like `SELECT 1 FROM r a, r b LIMIT 1` stop
+/// after emitting `N + M` joined rows instead of materializing the full Cartesian product!
+fn push_limit_hints(plan: PhysicalPlan) -> PhysicalPlan {
+    apply_limit_hint(plan, None)
+}
+
+fn apply_limit_hint(plan: PhysicalPlan, limit_hint: Option<usize>) -> PhysicalPlan {
+    match plan {
+        PhysicalPlan::Limit {
+            input,
+            limit,
+            offset,
+            schema,
+            estimated_rows,
+            cost,
+        } => {
+            let own_need = limit.map(|l| l.saturating_add(offset));
+            let combined = match (own_need, limit_hint) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b.saturating_add(offset)),
+                (None, None) => None,
+            };
+            PhysicalPlan::Limit {
+                input: Box::new(apply_limit_hint(*input, combined)),
+                limit,
+                offset,
+                schema,
+                estimated_rows,
+                cost,
+            }
+        }
+        PhysicalPlan::Project {
+            input,
+            expressions,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Project {
+            input: Box::new(apply_limit_hint(*input, limit_hint)),
+            expressions,
+            schema,
+            estimated_rows,
+            cost,
+        },
+        PhysicalPlan::NestedLoopJoin {
+            left,
+            right,
+            join_type,
+            condition,
+            early_limit,
+            schema,
+            estimated_rows,
+            cost,
+            reason,
+        } => {
+            let merged = match (early_limit, limit_hint) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            PhysicalPlan::NestedLoopJoin {
+                left: Box::new(apply_limit_hint(*left, None)),
+                right: Box::new(apply_limit_hint(*right, None)),
+                join_type,
+                condition,
+                early_limit: merged,
+                schema,
+                estimated_rows,
+                cost,
+                reason,
+            }
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            build_left,
+            left_keys,
+            right_keys,
+            residual_condition,
+            early_limit,
+            schema,
+            estimated_rows,
+            cost,
+            reason,
+        } => {
+            let merged = match (early_limit, limit_hint) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            PhysicalPlan::HashJoin {
+                left: Box::new(apply_limit_hint(*left, None)),
+                right: Box::new(apply_limit_hint(*right, None)),
+                join_type,
+                build_left,
+                left_keys,
+                right_keys,
+                residual_condition,
+                early_limit: merged,
+                schema,
+                estimated_rows,
+                cost,
+                reason,
+            }
+        }
+        PhysicalPlan::CteScan {
+            cte_name,
+            alias,
+            plan,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::CteScan {
+            cte_name,
+            alias,
+            plan: Box::new(apply_limit_hint(*plan, limit_hint)),
+            schema,
+            estimated_rows,
+            cost,
+        },
+        PhysicalPlan::Filter {
+            input,
+            predicate,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Filter {
+            input: Box::new(apply_limit_hint(*input, None)),
+            predicate,
+            schema,
+            estimated_rows,
+            cost,
+        },
+        PhysicalPlan::HashAggregate {
+            input,
+            group_keys,
+            aggregates,
+            having,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::HashAggregate {
+            input: Box::new(apply_limit_hint(*input, None)),
+            group_keys,
+            aggregates,
+            having,
+            schema,
+            estimated_rows,
+            cost,
+        },
+        PhysicalPlan::Window {
+            input,
+            windows,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Window {
+            input: Box::new(apply_limit_hint(*input, None)),
+            windows,
+            schema,
+            estimated_rows,
+            cost,
+        },
+        PhysicalPlan::Distinct {
+            input,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Distinct {
+            input: Box::new(apply_limit_hint(*input, None)),
+            schema,
+            estimated_rows,
+            cost,
+        },
+        PhysicalPlan::Sort {
+            input,
+            items,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::Sort {
+            input: Box::new(apply_limit_hint(*input, None)),
+            items,
+            schema,
+            estimated_rows,
+            cost,
+        },
+        PhysicalPlan::TopN {
+            input,
+            items,
+            limit,
+            offset,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::TopN {
+            input: Box::new(apply_limit_hint(*input, None)),
+            items,
+            limit,
+            offset,
+            schema,
+            estimated_rows,
+            cost,
+        },
+        PhysicalPlan::SetOp {
+            op,
+            left,
+            right,
+            schema,
+            estimated_rows,
+            cost,
+        } => PhysicalPlan::SetOp {
+            op,
+            left: Box::new(apply_limit_hint(*left, None)),
+            right: Box::new(apply_limit_hint(*right, None)),
+            schema,
+            estimated_rows,
+            cost,
+        },
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5957,6 +6503,8 @@ mod tests {
                         is_unique: true,
                         is_serial: false,
                         check_expr: None,
+                        missing_default: None,
+                        max_len: None,
                     },
                     ColumnSchema {
                         column_id: 2,
@@ -5969,6 +6517,8 @@ mod tests {
                         is_unique: true,
                         is_serial: false,
                         check_expr: None,
+                        missing_default: None,
+                        max_len: None,
                     },
                 ],
             )

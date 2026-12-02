@@ -314,6 +314,9 @@ impl<'a> Lexer<'a> {
                 Some(b'`') => self.lex_quoted_identifier(b'`')?,
                 Some(ch) if ch.is_ascii_digit() => self.lex_number()?,
                 Some(ch) if is_ident_start(ch) => self.lex_identifier_or_keyword(),
+                Some(b) if b >= 0x80 && self.peek_char().is_some_and(is_unicode_ident_start) => {
+                    self.lex_identifier_or_keyword()
+                }
                 Some(_) => {
                     let ch = self.peek_char().unwrap_or('?');
                     return Err(dql_err!(
@@ -538,10 +541,10 @@ impl<'a> Lexer<'a> {
     fn lex_identifier_or_keyword(&mut self) -> Token {
         let location = self.location();
         let start = self.pos;
-        self.bump_ascii();
-        while let Some(ch) = self.peek() {
-            if is_ident_continue(ch) {
-                self.bump_ascii();
+        self.bump_char();
+        while let Some(ch) = self.peek_char() {
+            if is_unicode_ident_continue(ch) {
+                self.bump_char();
             } else {
                 break;
             }
@@ -668,8 +671,13 @@ fn is_ident_start(ch: u8) -> bool {
 }
 
 #[inline]
-fn is_ident_continue(ch: u8) -> bool {
-    is_ident_start(ch) || ch.is_ascii_digit()
+fn is_unicode_ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_'
+}
+
+#[inline]
+fn is_unicode_ident_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
 }
 
 fn lookup_keyword(input: &str) -> Option<Keyword> {

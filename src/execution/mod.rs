@@ -4,7 +4,11 @@ mod window;
 use std::{
     cmp::Ordering,
     collections::BinaryHeap,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -21,12 +25,19 @@ use crate::{
 
 pub const DEFAULT_BATCH_SIZE: usize = 2048;
 pub const DEFAULT_WORK_MEM: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_QUERY_MEMORY: usize = 256 * 1024 * 1024;
 
-/// Execution tuning knobs propagated from `DatabaseConfig` into the vectorized executor.
-#[derive(Debug, Clone, Copy)]
+/// Execution tuning & safety knobs propagated from `DatabaseConfig` / `Session` into the executor.
+#[derive(Debug, Clone)]
 pub struct ExecOptions {
     pub batch_size: usize,
     pub work_mem: usize,
+    /// Per-query memory guard in bytes (0 = unlimited). Prevents join/materialization OOM kills.
+    pub max_query_memory: usize,
+    /// Cooperative cancellation flag set by PostgreSQL wire `CancelRequest`.
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Hard wall-clock deadline set by `SET statement_timeout = ...`.
+    pub deadline: Option<Instant>,
 }
 
 impl Default for ExecOptions {
@@ -34,7 +45,49 @@ impl Default for ExecOptions {
         Self {
             batch_size: DEFAULT_BATCH_SIZE,
             work_mem: DEFAULT_WORK_MEM,
+            max_query_memory: DEFAULT_MAX_QUERY_MEMORY,
+            cancel: None,
+            deadline: None,
         }
+    }
+}
+
+impl ExecOptions {
+    #[inline]
+    pub fn check_cancel(&self) -> DqlResult<()> {
+        if let Some(flag) = &self.cancel
+            && flag.load(AtomicOrdering::Relaxed)
+        {
+            return Err(dql_err!(
+                ErrorCode::QueryCanceled,
+                "executor::cancel",
+                "canceling statement due to user request"
+            ));
+        }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(dql_err!(
+                ErrorCode::QueryCanceled,
+                "executor::timeout",
+                "canceling statement due to statement timeout"
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn check_memory(&self, estimated_bytes: usize) -> DqlResult<()> {
+        if self.max_query_memory > 0 && estimated_bytes > self.max_query_memory {
+            return Err(dql_err!(
+                ErrorCode::OutOfMemory,
+                "executor::memory_limit",
+                "query memory limit exceeded ({} bytes > {} bytes max_query_memory)",
+                estimated_bytes,
+                self.max_query_memory
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -748,6 +801,14 @@ pub trait TableDataSource {
     fn current_user(&self) -> &str {
         crate::auth::DEFAULT_ROOT_USER
     }
+
+    fn last_insert_id(&self) -> i64 {
+        0
+    }
+
+    fn check_cancel(&self) -> DqlResult<()> {
+        Ok(())
+    }
 }
 
 /// Execute a `PhysicalPlan` using the Vectorized Batch Engine with default `work_mem`.
@@ -767,12 +828,22 @@ pub fn execute_plan(
 }
 
 /// Execute a `PhysicalPlan` using the Vectorized Batch Engine with explicit `ExecOptions`
-/// (batch size and `work_mem` spill threshold for external merge sorts).
+/// (batch size, `work_mem` spill threshold, per-query memory limit, cancellation & timeout).
 pub fn execute_plan_with_options(
     plan: &PhysicalPlan,
     source: &dyn TableDataSource,
     opts: ExecOptions,
 ) -> DqlResult<Vec<DataBatch>> {
+    execute_plan_ref(plan, source, &opts)
+}
+
+fn execute_plan_ref(
+    plan: &PhysicalPlan,
+    source: &dyn TableDataSource,
+    opts: &ExecOptions,
+) -> DqlResult<Vec<DataBatch>> {
+    opts.check_cancel()?;
+    source.check_cancel()?;
     let batch_size = opts.batch_size;
     match plan {
         PhysicalPlan::Values { rows, schema, .. } => {
@@ -802,6 +873,7 @@ pub fn execute_plan_with_options(
             if let Some(pred) = predicate {
                 let mut filtered = Vec::with_capacity(batches.len());
                 for batch in batches {
+                    opts.check_cancel()?;
                     let b = apply_vectorized_filter(batch, &pred.expr, source, batch_size)?;
                     if !b.is_empty() {
                         filtered.push(b);
@@ -826,6 +898,7 @@ pub fn execute_plan_with_options(
             if let Some(pred) = residual_predicate {
                 let mut filtered = Vec::with_capacity(batches.len());
                 for batch in batches {
+                    opts.check_cancel()?;
                     let b = apply_vectorized_filter(batch, &pred.expr, source, batch_size)?;
                     if !b.is_empty() {
                         filtered.push(b);
@@ -837,14 +910,15 @@ pub fn execute_plan_with_options(
             }
         }
 
-        PhysicalPlan::CteScan { plan, .. } => execute_plan_with_options(plan, source, opts),
+        PhysicalPlan::CteScan { plan, .. } => execute_plan_ref(plan, source, opts),
 
         PhysicalPlan::Filter {
             input, predicate, ..
         } => {
-            let batches = execute_plan_with_options(input, source, opts)?;
+            let batches = execute_plan_ref(input, source, opts)?;
             let mut out = Vec::with_capacity(batches.len());
             for batch in batches {
+                opts.check_cancel()?;
                 let b = apply_vectorized_filter(batch, &predicate.expr, source, batch_size)?;
                 if !b.is_empty() {
                     out.push(b);
@@ -859,12 +933,13 @@ pub fn execute_plan_with_options(
             schema,
             ..
         } => {
-            let batches = execute_plan_with_options(input, source, opts)?;
+            let batches = execute_plan_ref(input, source, opts)?;
             let mut out = Vec::with_capacity(batches.len());
             for batch in batches {
                 if batch.is_empty() {
                     continue;
                 }
+                opts.check_cancel()?;
                 let projected =
                     eval_project_batch(&batch, expressions, schema, source, batch_size)?;
                 if !projected.is_empty() {
@@ -882,11 +957,12 @@ pub fn execute_plan_with_options(
             left_keys,
             right_keys,
             residual_condition,
+            early_limit,
             schema,
             ..
         } => {
-            let left_batches = execute_plan_with_options(left, source, opts)?;
-            let right_batches = execute_plan_with_options(right, source, opts)?;
+            let left_batches = execute_plan_ref(left, source, opts)?;
+            let right_batches = execute_plan_ref(right, source, opts)?;
             execute_hash_join(
                 &left_batches,
                 &right_batches,
@@ -897,9 +973,10 @@ pub fn execute_plan_with_options(
                 left_keys,
                 right_keys,
                 residual_condition.as_ref(),
+                *early_limit,
                 schema,
                 source,
-                batch_size,
+                opts,
             )
         }
 
@@ -908,11 +985,12 @@ pub fn execute_plan_with_options(
             right,
             join_type,
             condition,
+            early_limit,
             schema,
             ..
         } => {
-            let left_batches = execute_plan_with_options(left, source, opts)?;
-            let right_batches = execute_plan_with_options(right, source, opts)?;
+            let left_batches = execute_plan_ref(left, source, opts)?;
+            let right_batches = execute_plan_ref(right, source, opts)?;
             execute_nested_loop_join(
                 &left_batches,
                 &right_batches,
@@ -920,9 +998,10 @@ pub fn execute_plan_with_options(
                 right.schema(),
                 *join_type,
                 condition.as_ref(),
+                *early_limit,
                 schema,
                 source,
-                batch_size,
+                opts,
             )
         }
 
@@ -934,7 +1013,37 @@ pub fn execute_plan_with_options(
             schema,
             ..
         } => {
-            let batches = execute_plan_with_options(input, source, opts)?;
+            // K3: Streaming Aggregation directly over NestedLoopJoin (zero intermediate row materialization!).
+            // Prevents OOM on non-equi / cross join aggregates like `SELECT COUNT(*) FROM r a, r b WHERE a.v + b.v < 0`.
+            if let PhysicalPlan::NestedLoopJoin {
+                left,
+                right,
+                join_type,
+                condition,
+                early_limit: None,
+                schema: join_schema,
+                ..
+            } = input.as_ref()
+            {
+                let left_batches = execute_plan_ref(left, source, opts)?;
+                let right_batches = execute_plan_ref(right, source, opts)?;
+                return execute_aggregate_over_nlj(
+                    &left_batches,
+                    &right_batches,
+                    left.schema(),
+                    right.schema(),
+                    *join_type,
+                    condition.as_ref(),
+                    join_schema,
+                    group_keys,
+                    aggregates,
+                    having.as_ref(),
+                    schema,
+                    source,
+                    opts,
+                );
+            }
+            let batches = execute_plan_ref(input, source, opts)?;
             execute_hash_aggregate(
                 &batches,
                 group_keys,
@@ -952,15 +1061,16 @@ pub fn execute_plan_with_options(
             schema,
             ..
         } => {
-            let batches = execute_plan_with_options(input, source, opts)?;
+            let batches = execute_plan_ref(input, source, opts)?;
             window::execute_window(&batches, windows, schema, source, batch_size)
         }
 
         PhysicalPlan::Distinct { input, schema, .. } => {
-            let batches = execute_plan_with_options(input, source, opts)?;
+            let batches = execute_plan_ref(input, source, opts)?;
             let mut seen: FxHashSet<CompositeKey> = FxHashSet::default();
             let mut unique_rows = Vec::new();
             for batch in batches {
+                opts.check_cancel()?;
                 for row in batch.to_rows() {
                     let key = CompositeKey(row.iter().map(ScalarValue::to_key).collect());
                     if seen.insert(key) {
@@ -977,7 +1087,8 @@ pub fn execute_plan_with_options(
             schema,
             ..
         } => {
-            let batches = execute_plan_with_options(input, source, opts)?;
+            let batches = execute_plan_ref(input, source, opts)?;
+            opts.check_cancel()?;
             external_sort::execute_sort(&batches, items, schema, source, batch_size, opts.work_mem)
         }
 
@@ -989,11 +1100,12 @@ pub fn execute_plan_with_options(
             schema,
             ..
         } => {
-            let batches = execute_plan_with_options(input, source, opts)?;
+            let batches = execute_plan_ref(input, source, opts)?;
             let max_keep = limit.saturating_add(*offset);
             if max_keep == 0 {
                 return Ok(Vec::new());
             }
+            opts.check_cancel()?;
             execute_top_n(&batches, items, *limit, *offset, schema, source, batch_size)
         }
 
@@ -1004,7 +1116,7 @@ pub fn execute_plan_with_options(
             schema,
             ..
         } => {
-            let batches = execute_plan_with_options(input, source, opts)?;
+            let batches = execute_plan_ref(input, source, opts)?;
             let mut skipped = 0usize;
             let mut remaining = limit.unwrap_or(usize::MAX);
             let mut out_rows = Vec::new();
@@ -1035,8 +1147,8 @@ pub fn execute_plan_with_options(
             schema,
             ..
         } => {
-            let left_rows = flatten_batches(&execute_plan_with_options(left, source, opts)?);
-            let right_rows = flatten_batches(&execute_plan_with_options(right, source, opts)?);
+            let left_rows = flatten_batches(&execute_plan_ref(left, source, opts)?);
+            let right_rows = flatten_batches(&execute_plan_ref(right, source, opts)?);
             let result = match op {
                 SetOperator::UnionAll => {
                     let mut out = left_rows;
@@ -1424,10 +1536,15 @@ fn execute_hash_join(
     left_keys: &[TypedExpr],
     right_keys: &[TypedExpr],
     residual: Option<&TypedExpr>,
+    early_limit: Option<usize>,
     out_schema: &[OutputColumn],
     source: &dyn TableDataSource,
-    batch_size: usize,
+    opts: &ExecOptions,
 ) -> DqlResult<Vec<DataBatch>> {
+    let batch_size = opts.batch_size;
+    if early_limit == Some(0) {
+        return Ok(Vec::new());
+    }
     // Ultra-fast zero-boxing columnar path for single integer-key INNER joins without residual!
     if join_type == JoinType::Inner
         && residual.is_none()
@@ -1441,9 +1558,10 @@ fn execute_hash_join(
             *lcol,
             *rcol,
             build_left,
+            early_limit,
             out_schema,
-            batch_size,
-        )
+            opts,
+        )?
     {
         return Ok(res);
     }
@@ -1456,10 +1574,13 @@ fn execute_hash_join(
 
     let left_width = left_schema.len();
     let right_width = right_schema.len();
+    let total_width = (left_width + right_width).max(1);
+    let est_row_bytes = total_width * 40 + 24;
     let null_left = vec![ScalarValue::Null; left_width];
     let null_right = vec![ScalarValue::Null; right_width];
 
     let mut out_rows: Vec<Row> = Vec::new();
+    let mut ops_tick: usize = 0;
 
     if build_left {
         let mut ht: FxHashMap<&CompositeKey, Vec<usize>> = FxHashMap::default();
@@ -1471,7 +1592,7 @@ fn execute_hash_join(
             }
         }
 
-        for (ri, rrow) in right_rows.iter().enumerate() {
+        'outer_bl: for (ri, rrow) in right_rows.iter().enumerate() {
             let key = &right_key_list[ri];
             let mut r_matched = false;
 
@@ -1479,6 +1600,10 @@ fn execute_hash_join(
                 && let Some(matches) = ht.get(key)
             {
                 for &li in matches {
+                    ops_tick = ops_tick.wrapping_add(1);
+                    if (ops_tick & 4095) == 0 {
+                        opts.check_cancel()?;
+                    }
                     let mut combined = Vec::with_capacity(left_width + right_width);
                     combined.extend_from_slice(&left_rows[li]);
                     combined.extend_from_slice(rrow);
@@ -1486,6 +1611,14 @@ fn execute_hash_join(
                         left_matched[li] = true;
                         r_matched = true;
                         out_rows.push(combined);
+                        if let Some(lim) = early_limit
+                            && out_rows.len() >= lim
+                        {
+                            break 'outer_bl;
+                        }
+                        if (out_rows.len() & 1023) == 0 {
+                            opts.check_memory(out_rows.len().saturating_mul(est_row_bytes))?;
+                        }
                     }
                 }
             }
@@ -1495,16 +1628,34 @@ fn execute_hash_join(
                 combined.extend_from_slice(&null_left);
                 combined.extend_from_slice(rrow);
                 out_rows.push(combined);
+                if let Some(lim) = early_limit
+                    && out_rows.len() >= lim
+                {
+                    break 'outer_bl;
+                }
+                if (out_rows.len() & 1023) == 0 {
+                    opts.check_memory(out_rows.len().saturating_mul(est_row_bytes))?;
+                }
             }
         }
 
-        if matches!(join_type, JoinType::Left | JoinType::Full) {
+        if matches!(join_type, JoinType::Left | JoinType::Full)
+            && early_limit.is_none_or(|lim| out_rows.len() < lim)
+        {
             for (li, matched) in left_matched.into_iter().enumerate() {
                 if !matched {
                     let mut combined = Vec::with_capacity(left_width + right_width);
                     combined.extend_from_slice(&left_rows[li]);
                     combined.extend_from_slice(&null_right);
                     out_rows.push(combined);
+                    if let Some(lim) = early_limit
+                        && out_rows.len() >= lim
+                    {
+                        break;
+                    }
+                    if (out_rows.len() & 1023) == 0 {
+                        opts.check_memory(out_rows.len().saturating_mul(est_row_bytes))?;
+                    }
                 }
             }
         }
@@ -1518,7 +1669,7 @@ fn execute_hash_join(
             }
         }
 
-        for (li, lrow) in left_rows.iter().enumerate() {
+        'outer_br: for (li, lrow) in left_rows.iter().enumerate() {
             let key = &left_key_list[li];
             let mut l_matched = false;
 
@@ -1526,6 +1677,10 @@ fn execute_hash_join(
                 && let Some(matches) = ht.get(key)
             {
                 for &ri in matches {
+                    ops_tick = ops_tick.wrapping_add(1);
+                    if (ops_tick & 4095) == 0 {
+                        opts.check_cancel()?;
+                    }
                     let mut combined = Vec::with_capacity(left_width + right_width);
                     combined.extend_from_slice(lrow);
                     combined.extend_from_slice(&right_rows[ri]);
@@ -1533,6 +1688,14 @@ fn execute_hash_join(
                         right_matched[ri] = true;
                         l_matched = true;
                         out_rows.push(combined);
+                        if let Some(lim) = early_limit
+                            && out_rows.len() >= lim
+                        {
+                            break 'outer_br;
+                        }
+                        if (out_rows.len() & 1023) == 0 {
+                            opts.check_memory(out_rows.len().saturating_mul(est_row_bytes))?;
+                        }
                     }
                 }
             }
@@ -1542,16 +1705,34 @@ fn execute_hash_join(
                 combined.extend_from_slice(lrow);
                 combined.extend_from_slice(&null_right);
                 out_rows.push(combined);
+                if let Some(lim) = early_limit
+                    && out_rows.len() >= lim
+                {
+                    break 'outer_br;
+                }
+                if (out_rows.len() & 1023) == 0 {
+                    opts.check_memory(out_rows.len().saturating_mul(est_row_bytes))?;
+                }
             }
         }
 
-        if matches!(join_type, JoinType::Right | JoinType::Full) {
+        if matches!(join_type, JoinType::Right | JoinType::Full)
+            && early_limit.is_none_or(|lim| out_rows.len() < lim)
+        {
             for (ri, matched) in right_matched.into_iter().enumerate() {
                 if !matched {
                     let mut combined = Vec::with_capacity(left_width + right_width);
                     combined.extend_from_slice(&null_left);
                     combined.extend_from_slice(&right_rows[ri]);
                     out_rows.push(combined);
+                    if let Some(lim) = early_limit
+                        && out_rows.len() >= lim
+                    {
+                        break;
+                    }
+                    if (out_rows.len() & 1023) == 0 {
+                        opts.check_memory(out_rows.len().saturating_mul(est_row_bytes))?;
+                    }
                 }
             }
         }
@@ -1591,24 +1772,31 @@ fn extract_rows_and_keys(
 
 /// Zero-boxing columnar integer hash join: builds `FxHashMap<i64, (u32, u32)>` (with chained overflow)
 /// directly on integer column vectors and materializes columnar output batches!
+#[allow(clippy::too_many_arguments)]
 fn try_fast_int_columnar_inner_join(
     left_batches: &[DataBatch],
     right_batches: &[DataBatch],
     lcol: usize,
     rcol: usize,
     build_left: bool,
+    early_limit: Option<usize>,
     out_schema: &[OutputColumn],
-    batch_size: usize,
-) -> Option<Vec<DataBatch>> {
+    opts: &ExecOptions,
+) -> DqlResult<Option<Vec<DataBatch>>> {
+    let batch_size = opts.batch_size;
     if left_batches.is_empty() || right_batches.is_empty() {
-        return Some(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let is_int_col =
         |cv: &ColumnVector| matches!(cv, ColumnVector::Int32 { .. } | ColumnVector::Int64 { .. });
-    if !is_int_col(left_batches[0].columns.get(lcol)?)
-        || !is_int_col(right_batches[0].columns.get(rcol)?)
-    {
-        return None;
+    let Some(lc) = left_batches[0].columns.get(lcol) else {
+        return Ok(None);
+    };
+    let Some(rc) = right_batches[0].columns.get(rcol) else {
+        return Ok(None);
+    };
+    if !is_int_col(lc) || !is_int_col(rc) {
+        return Ok(None);
     }
 
     // Compact batches once if they carry selection vectors so direct indexing is branchless.
@@ -1623,7 +1811,7 @@ fn try_fast_int_columnar_inner_join(
         .map(DataBatch::compact)
         .collect();
     if left_compact.is_empty() || right_compact.is_empty() {
-        return Some(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     // Build flat hash table: head pointer per key + linked next array (ZERO Vec allocation per key!)
@@ -1677,10 +1865,17 @@ fn try_fast_int_columnar_inner_join(
     let mut left_coords: Vec<(u32, u32)> = Vec::with_capacity(batch_size);
     let mut right_coords: Vec<(u32, u32)> = Vec::with_capacity(batch_size);
     let mut out_batches: Vec<DataBatch> = Vec::new();
+    let mut emitted_rows: usize = 0;
+    let est_row_bytes = out_schema.len().max(1) * 24;
+    let mut ops_tick: usize = 0;
 
-    for (pbi, pb) in probe_batches.iter().enumerate() {
+    'probe: for (pbi, pb) in probe_batches.iter().enumerate() {
         let col = &pb.columns[probe_col];
         for pr in 0..pb.num_rows {
+            ops_tick = ops_tick.wrapping_add(1);
+            if (ops_tick & 4095) == 0 {
+                opts.check_cancel()?;
+            }
             if let Some(k) = get_i64(col, pr) {
                 let mut cur = head.get(&k).copied().unwrap_or(NONE_IDX);
                 while cur != NONE_IDX {
@@ -1693,7 +1888,9 @@ fn try_fast_int_columnar_inner_join(
                         left_coords.push(pc);
                         right_coords.push(bc);
                     }
+                    emitted_rows += 1;
                     if left_coords.len() >= batch_size {
+                        opts.check_memory(emitted_rows.saturating_mul(est_row_bytes))?;
                         out_batches.push(materialize_joined_batch(
                             &left_compact,
                             &right_compact,
@@ -1704,6 +1901,11 @@ fn try_fast_int_columnar_inner_join(
                         left_coords.clear();
                         right_coords.clear();
                     }
+                    if let Some(lim) = early_limit
+                        && emitted_rows >= lim
+                    {
+                        break 'probe;
+                    }
                     cur = next_link[cur as usize];
                 }
             }
@@ -1711,6 +1913,7 @@ fn try_fast_int_columnar_inner_join(
     }
 
     if !left_coords.is_empty() {
+        opts.check_memory(emitted_rows.saturating_mul(est_row_bytes))?;
         out_batches.push(materialize_joined_batch(
             &left_compact,
             &right_compact,
@@ -1720,7 +1923,7 @@ fn try_fast_int_columnar_inner_join(
         ));
     }
 
-    Some(out_batches)
+    Ok(Some(out_batches))
 }
 
 /// Column-by-column gather from `(batch_idx, row_idx)` coordinate arrays — cache-friendly & zero ScalarValue boxing!
@@ -1835,30 +2038,50 @@ fn execute_nested_loop_join(
     right_schema: &[OutputColumn],
     join_type: JoinType,
     condition: Option<&TypedExpr>,
+    early_limit: Option<usize>,
     out_schema: &[OutputColumn],
     source: &dyn TableDataSource,
-    batch_size: usize,
+    opts: &ExecOptions,
 ) -> DqlResult<Vec<DataBatch>> {
+    let batch_size = opts.batch_size;
+    if early_limit == Some(0) {
+        return Ok(Vec::new());
+    }
     let left_rows = flatten_batches(left_batches);
     let right_rows = flatten_batches(right_batches);
     let left_width = left_schema.len();
     let right_width = right_schema.len();
+    let total_width = (left_width + right_width).max(1);
+    let est_row_bytes = total_width * 40 + 24;
     let null_left = vec![ScalarValue::Null; left_width];
     let null_right = vec![ScalarValue::Null; right_width];
 
     let mut right_matched = vec![false; right_rows.len()];
     let mut out_rows = Vec::new();
+    let mut scratch = vec![ScalarValue::Null; left_width + right_width];
+    let mut ops_tick: usize = 0;
 
-    for lrow in &left_rows {
+    'outer: for lrow in &left_rows {
         let mut l_matched = false;
+        scratch[..left_width].clone_from_slice(lrow);
         for (ri, rrow) in right_rows.iter().enumerate() {
-            let mut combined = Vec::with_capacity(left_width + right_width);
-            combined.extend_from_slice(lrow);
-            combined.extend_from_slice(rrow);
-            if check_residual(&combined, condition, out_schema, source, batch_size)? {
+            ops_tick = ops_tick.wrapping_add(1);
+            if (ops_tick & 4095) == 0 {
+                opts.check_cancel()?;
+            }
+            scratch[left_width..].clone_from_slice(rrow);
+            if check_residual(&scratch, condition, out_schema, source, batch_size)? {
                 l_matched = true;
                 right_matched[ri] = true;
-                out_rows.push(combined);
+                out_rows.push(scratch.clone());
+                if let Some(lim) = early_limit
+                    && out_rows.len() >= lim
+                {
+                    break 'outer;
+                }
+                if (out_rows.len() & 1023) == 0 {
+                    opts.check_memory(out_rows.len().saturating_mul(est_row_bytes))?;
+                }
             }
         }
         if !l_matched && matches!(join_type, JoinType::Left | JoinType::Full) {
@@ -1866,20 +2089,241 @@ fn execute_nested_loop_join(
             combined.extend_from_slice(lrow);
             combined.extend_from_slice(&null_right);
             out_rows.push(combined);
+            if let Some(lim) = early_limit
+                && out_rows.len() >= lim
+            {
+                break 'outer;
+            }
+            if (out_rows.len() & 1023) == 0 {
+                opts.check_memory(out_rows.len().saturating_mul(est_row_bytes))?;
+            }
         }
     }
 
-    if matches!(join_type, JoinType::Right | JoinType::Full) {
+    if matches!(join_type, JoinType::Right | JoinType::Full)
+        && early_limit.is_none_or(|lim| out_rows.len() < lim)
+    {
         for (ri, matched) in right_matched.into_iter().enumerate() {
             if !matched {
                 let mut combined = Vec::with_capacity(left_width + right_width);
                 combined.extend_from_slice(&null_left);
                 combined.extend_from_slice(&right_rows[ri]);
                 out_rows.push(combined);
+                if let Some(lim) = early_limit
+                    && out_rows.len() >= lim
+                {
+                    break;
+                }
+                if (out_rows.len() & 1023) == 0 {
+                    opts.check_memory(out_rows.len().saturating_mul(est_row_bytes))?;
+                }
             }
         }
     }
 
+    Ok(chunk_rows(out_schema, out_rows, batch_size))
+}
+
+/// Fused streaming `HashAggregate` directly over `NestedLoopJoin`: evaluates the join predicate
+/// and feeds matching rows straight into aggregate accumulators using a single reusable scratch row
+/// buffer — O(1) intermediate join memory even for 10M+ non-equi join pairs (K3)!
+#[allow(clippy::too_many_arguments)]
+fn execute_aggregate_over_nlj(
+    left_batches: &[DataBatch],
+    right_batches: &[DataBatch],
+    left_schema: &[OutputColumn],
+    right_schema: &[OutputColumn],
+    join_type: JoinType,
+    condition: Option<&TypedExpr>,
+    join_schema: &[OutputColumn],
+    group_keys: &[TypedExpr],
+    aggregates: &[AggregateCall],
+    having: Option<&TypedExpr>,
+    out_schema: &[OutputColumn],
+    source: &dyn TableDataSource,
+    opts: &ExecOptions,
+) -> DqlResult<Vec<DataBatch>> {
+    let batch_size = opts.batch_size;
+    let left_rows = flatten_batches(left_batches);
+    let right_rows = flatten_batches(right_batches);
+    let left_width = left_schema.len();
+    let right_width = right_schema.len();
+    let null_left = vec![ScalarValue::Null; left_width];
+    let null_right = vec![ScalarValue::Null; right_width];
+
+    let mut right_matched = if matches!(join_type, JoinType::Right | JoinType::Full) {
+        vec![false; right_rows.len()]
+    } else {
+        Vec::new()
+    };
+
+    let mut scratch = vec![ScalarValue::Null; left_width + right_width];
+    let mut arg_buf: Vec<ScalarValue> = Vec::with_capacity(2);
+    let mut ops_tick: usize = 0;
+
+    if group_keys.is_empty() {
+        let mut states: Vec<AggState> = aggregates.iter().map(AggState::from_call).collect();
+        let all_count_star = aggregates
+            .iter()
+            .all(|c| c.func == AggregateFunction::CountStar && !c.distinct);
+
+        let mut feed_row = |row: &[ScalarValue], states: &mut [AggState]| -> DqlResult<()> {
+            if all_count_star {
+                for st in states.iter_mut() {
+                    if let AggState::CountStar(c) = st {
+                        *c += 1;
+                    }
+                }
+                return Ok(());
+            }
+            for (agg_idx, call) in aggregates.iter().enumerate() {
+                arg_buf.clear();
+                for arg in &call.args {
+                    arg_buf.push(eval_scalar_row(
+                        &arg.expr,
+                        row,
+                        join_schema,
+                        source,
+                        batch_size,
+                    )?);
+                }
+                states[agg_idx].update(&arg_buf)?;
+            }
+            Ok(())
+        };
+
+        for lrow in &left_rows {
+            let mut l_matched = false;
+            scratch[..left_width].clone_from_slice(lrow);
+            for (ri, rrow) in right_rows.iter().enumerate() {
+                ops_tick = ops_tick.wrapping_add(1);
+                if (ops_tick & 4095) == 0 {
+                    opts.check_cancel()?;
+                }
+                scratch[left_width..].clone_from_slice(rrow);
+                if check_residual(&scratch, condition, join_schema, source, batch_size)? {
+                    l_matched = true;
+                    if !right_matched.is_empty() {
+                        right_matched[ri] = true;
+                    }
+                    feed_row(&scratch, &mut states)?;
+                }
+            }
+            if !l_matched && matches!(join_type, JoinType::Left | JoinType::Full) {
+                scratch[left_width..].clone_from_slice(&null_right);
+                feed_row(&scratch, &mut states)?;
+            }
+        }
+        if matches!(join_type, JoinType::Right | JoinType::Full) {
+            scratch[..left_width].clone_from_slice(&null_left);
+            for (ri, matched) in right_matched.into_iter().enumerate() {
+                if !matched {
+                    scratch[left_width..].clone_from_slice(&right_rows[ri]);
+                    feed_row(&scratch, &mut states)?;
+                }
+            }
+        }
+
+        let row: Row = states.into_iter().map(AggState::finalize).collect();
+        let batch = DataBatch::from_rows(out_schema, &[row]);
+        if let Some(h) = having
+            && !eval_bool(&batch, &h.expr, 0, source, batch_size)?
+        {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![batch]);
+    }
+
+    // Grouped streaming aggregate over NLJ
+    let mut groups: FxHashMap<CompositeKey, (Vec<ScalarValue>, Vec<AggState>)> =
+        FxHashMap::default();
+    let mut group_order: Vec<CompositeKey> = Vec::new();
+    let est_group_bytes = (group_keys.len() + aggregates.len()).max(1) * 48 + 64;
+
+    let mut feed_grouped = |row: &[ScalarValue]| -> DqlResult<()> {
+        let mut gvals = Vec::with_capacity(group_keys.len());
+        let mut gkeys = Vec::with_capacity(group_keys.len());
+        for gk in group_keys {
+            let v = eval_scalar_row(&gk.expr, row, join_schema, source, batch_size)?;
+            gkeys.push(v.to_key());
+            gvals.push(v);
+        }
+        let ck = CompositeKey(gkeys);
+        let states = if let Some((_, st)) = groups.get_mut(&ck) {
+            st
+        } else {
+            if (group_order.len() & 1023) == 0 {
+                opts.check_memory(group_order.len().saturating_mul(est_group_bytes))?;
+            }
+            group_order.push(ck.clone());
+            let init: Vec<AggState> = aggregates.iter().map(AggState::from_call).collect();
+            &mut groups.entry(ck).or_insert((gvals, init)).1
+        };
+        for (agg_idx, call) in aggregates.iter().enumerate() {
+            arg_buf.clear();
+            for arg in &call.args {
+                arg_buf.push(eval_scalar_row(
+                    &arg.expr,
+                    row,
+                    join_schema,
+                    source,
+                    batch_size,
+                )?);
+            }
+            states[agg_idx].update(&arg_buf)?;
+        }
+        Ok(())
+    };
+
+    for lrow in &left_rows {
+        let mut l_matched = false;
+        scratch[..left_width].clone_from_slice(lrow);
+        for (ri, rrow) in right_rows.iter().enumerate() {
+            ops_tick = ops_tick.wrapping_add(1);
+            if (ops_tick & 4095) == 0 {
+                opts.check_cancel()?;
+            }
+            scratch[left_width..].clone_from_slice(rrow);
+            if check_residual(&scratch, condition, join_schema, source, batch_size)? {
+                l_matched = true;
+                if !right_matched.is_empty() {
+                    right_matched[ri] = true;
+                }
+                feed_grouped(&scratch)?;
+            }
+        }
+        if !l_matched && matches!(join_type, JoinType::Left | JoinType::Full) {
+            scratch[left_width..].clone_from_slice(&null_right);
+            feed_grouped(&scratch)?;
+        }
+    }
+    if matches!(join_type, JoinType::Right | JoinType::Full) {
+        scratch[..left_width].clone_from_slice(&null_left);
+        for (ri, matched) in right_matched.into_iter().enumerate() {
+            if !matched {
+                scratch[left_width..].clone_from_slice(&right_rows[ri]);
+                feed_grouped(&scratch)?;
+            }
+        }
+    }
+
+    let mut out_rows = Vec::with_capacity(group_order.len());
+    for ck in group_order {
+        if let Some((gvals, states)) = groups.remove(&ck) {
+            let mut row = Vec::with_capacity(gvals.len() + states.len());
+            row.extend(gvals);
+            for st in states {
+                row.push(st.finalize());
+            }
+            if let Some(h) = having {
+                let b = DataBatch::from_rows(out_schema, std::slice::from_ref(&row));
+                if !eval_bool(&b, &h.expr, 0, source, batch_size)? {
+                    continue;
+                }
+            }
+            out_rows.push(row);
+        }
+    }
     Ok(chunk_rows(out_schema, out_rows, batch_size))
 }
 
@@ -1897,8 +2341,86 @@ fn eval_join_key(
     Ok(CompositeKey(vals))
 }
 
+/// Zero-allocation expression evaluator directly over a single `&[ScalarValue]` row
+/// (eliminates per-pair `DataBatch` allocations in nested-loop join predicates and streaming aggs!).
+fn eval_scalar_row(
+    expr: &BoundExpr,
+    row: &[ScalarValue],
+    schema: &[OutputColumn],
+    source: &dyn TableDataSource,
+    batch_size: usize,
+) -> DqlResult<ScalarValue> {
+    match expr {
+        BoundExpr::Column(idx) => Ok(row[*idx].clone()),
+        BoundExpr::Literal(v) => Ok(v.clone()),
+        BoundExpr::Unary { op, expr } => {
+            let v = eval_scalar_row(expr, row, schema, source, batch_size)?;
+            match op {
+                UnaryOperator::Plus => Ok(v),
+                UnaryOperator::Minus => negate(v),
+                UnaryOperator::Not => match v {
+                    ScalarValue::Bool(b) => Ok(ScalarValue::Bool(!b)),
+                    ScalarValue::Null => Ok(ScalarValue::Null),
+                    _ => Err(dql_err!(
+                        ErrorCode::TypeError,
+                        "executor::not",
+                        "NOT requires boolean operand"
+                    )),
+                },
+            }
+        }
+        BoundExpr::Binary { left, op, right } => match op {
+            BinaryOperator::And => {
+                let l = eval_scalar_row(left, row, schema, source, batch_size)?;
+                if matches!(l, ScalarValue::Bool(false)) {
+                    return Ok(ScalarValue::Bool(false));
+                }
+                let r = eval_scalar_row(right, row, schema, source, batch_size)?;
+                match (l, r) {
+                    (ScalarValue::Bool(a), ScalarValue::Bool(b)) => Ok(ScalarValue::Bool(a && b)),
+                    (ScalarValue::Bool(false), _) | (_, ScalarValue::Bool(false)) => {
+                        Ok(ScalarValue::Bool(false))
+                    }
+                    _ => Ok(ScalarValue::Null),
+                }
+            }
+            BinaryOperator::Or => {
+                let l = eval_scalar_row(left, row, schema, source, batch_size)?;
+                if matches!(l, ScalarValue::Bool(true)) {
+                    return Ok(ScalarValue::Bool(true));
+                }
+                let r = eval_scalar_row(right, row, schema, source, batch_size)?;
+                match (l, r) {
+                    (ScalarValue::Bool(a), ScalarValue::Bool(b)) => Ok(ScalarValue::Bool(a || b)),
+                    (ScalarValue::Bool(true), _) | (_, ScalarValue::Bool(true)) => {
+                        Ok(ScalarValue::Bool(true))
+                    }
+                    _ => Ok(ScalarValue::Null),
+                }
+            }
+            _ => {
+                let l = eval_scalar_row(left, row, schema, source, batch_size)?;
+                let r = eval_scalar_row(right, row, schema, source, batch_size)?;
+                eval_binary(*op, l, r)
+            }
+        },
+        BoundExpr::Cast {
+            expr,
+            data_type,
+            max_len,
+        } => {
+            let v = eval_scalar_row(expr, row, schema, source, batch_size)?;
+            cast_with_max_len(v, data_type, *max_len)
+        }
+        _ => {
+            let batch = DataBatch::from_rows(schema, &[row.to_vec()]);
+            eval_scalar_expr(expr, &batch, 0, source, batch_size)
+        }
+    }
+}
+
 fn check_residual(
-    combined_row: &Row,
+    combined_row: &[ScalarValue],
     residual: Option<&TypedExpr>,
     schema: &[OutputColumn],
     source: &dyn TableDataSource,
@@ -1907,8 +2429,16 @@ fn check_residual(
     let Some(cond) = residual else {
         return Ok(true);
     };
-    let batch = DataBatch::from_rows(schema, std::slice::from_ref(combined_row));
-    eval_bool(&batch, &cond.expr, 0, source, batch_size)
+    match eval_scalar_row(&cond.expr, combined_row, schema, source, batch_size)? {
+        ScalarValue::Bool(v) => Ok(v),
+        ScalarValue::Null => Ok(false),
+        other => Err(dql_err!(
+            ErrorCode::TypeError,
+            "executor::check_residual",
+            "expected boolean join condition, got {:?}",
+            other.data_type()
+        )),
+    }
 }
 
 // =============================================================================
@@ -3064,12 +3594,11 @@ impl Ord for TopNEntry {
             .zip(other.sort_keys.iter())
             .zip(self.directions.iter())
         {
-            let ord = a.total_cmp(b, nulls_first).unwrap_or(Ordering::Equal);
+            let ord = a
+                .compare_directed(b, dir == SortDirection::Desc, nulls_first)
+                .unwrap_or(Ordering::Equal);
             if ord != Ordering::Equal {
-                return match dir {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                };
+                return ord;
             }
         }
         Ordering::Equal
@@ -3152,12 +3681,9 @@ pub(crate) fn compare_sort_keys(
     items: &[BoundOrderItem],
 ) -> DqlResult<Ordering> {
     for ((l, r), item) in left.iter().zip(right.iter()).zip(items.iter()) {
-        let ord = l.total_cmp(r, item.nulls_first)?;
+        let ord = l.compare_directed(r, item.direction == SortDirection::Desc, item.nulls_first)?;
         if ord != Ordering::Equal {
-            return Ok(match item.direction {
-                SortDirection::Asc => ord,
-                SortDirection::Desc => ord.reverse(),
-            });
+            return Ok(ord);
         }
     }
     Ok(Ordering::Equal)
@@ -3272,7 +3798,7 @@ pub fn eval_scalar_expr(
             eval_binary(*op, lv, rv)
         }
         BoundExpr::FuncCall { name, args, .. } => {
-            // Special lazy handling for COALESCE and MySQL IFNULL(a, b)
+            // Special lazy handling for COALESCE, MySQL IFNULL(a, b), and MySQL IF(cond, a, b)
             if name == "COALESCE" || name == "IFNULL" {
                 if name == "IFNULL" && args.len() != 2 {
                     return Err(dql_err!(
@@ -3289,12 +3815,49 @@ pub fn eval_scalar_expr(
                 }
                 return Ok(ScalarValue::Null);
             }
+            if name == "IF" {
+                if args.len() != 3 {
+                    return Err(dql_err!(
+                        ErrorCode::ExecutionError,
+                        "fn::if",
+                        "IF requires exactly 3 arguments"
+                    ));
+                }
+                let cond_val = eval_scalar_expr(&args[0], batch, row, source, batch_size)?;
+                let truthy = match cond_val {
+                    ScalarValue::Bool(b) => b,
+                    ScalarValue::Null => false,
+                    ScalarValue::Int8(n) => n != 0,
+                    ScalarValue::Int16(n) => n != 0,
+                    ScalarValue::Int32(n) => n != 0,
+                    ScalarValue::Int64(n) => n != 0,
+                    ScalarValue::Float32(f) => f != 0.0,
+                    ScalarValue::Float64(f) => f != 0.0,
+                    ScalarValue::Decimal(m, _) => m != 0,
+                    other => {
+                        return Err(dql_err!(
+                            ErrorCode::TypeError,
+                            "fn::if",
+                            "IF condition expected boolean/numeric, got {:?}",
+                            other.data_type()
+                        ));
+                    }
+                };
+                return if truthy {
+                    eval_scalar_expr(&args[1], batch, row, source, batch_size)
+                } else {
+                    eval_scalar_expr(&args[2], batch, row, source, batch_size)
+                };
+            }
             let mut vals = Vec::with_capacity(args.len());
             for arg in args {
                 vals.push(eval_scalar_expr(arg, batch, row, source, batch_size)?);
             }
             if name == "CURRENT_USER" {
                 return Ok(ScalarValue::Text(source.current_user().to_string()));
+            }
+            if name == "LAST_INSERT_ID" {
+                return Ok(ScalarValue::Int64(source.last_insert_id()));
             }
             if name == "NEXTVAL" {
                 let seq_name = vals
@@ -3370,9 +3933,13 @@ pub fn eval_scalar_expr(
             }
             eval_function(name, &vals)
         }
-        BoundExpr::Cast { expr, data_type } => {
+        BoundExpr::Cast {
+            expr,
+            data_type,
+            max_len,
+        } => {
             let val = eval_scalar_expr(expr, batch, row, source, batch_size)?;
-            val.cast_to(data_type)
+            cast_with_max_len(val, data_type, *max_len)
         }
         BoundExpr::Between {
             expr,
@@ -3824,8 +4391,58 @@ fn negate(value: ScalarValue) -> DqlResult<ScalarValue> {
     }
 }
 
+/// Explicit `CAST(x AS VARCHAR(n))` truncates text to at most `n` Unicode characters
+/// (matching PostgreSQL standard SQL explicit cast semantics).
+fn cast_with_max_len(
+    val: ScalarValue,
+    data_type: &DataType,
+    max_len: Option<u32>,
+) -> DqlResult<ScalarValue> {
+    let mut casted = val.cast_to(data_type)?;
+    if *data_type == DataType::Text
+        && let (Some(limit), ScalarValue::Text(s)) = (max_len, &mut casted)
+    {
+        let max_chars = limit as usize;
+        if s.chars().count() > max_chars {
+            *s = s.chars().take(max_chars).collect();
+        }
+    }
+    Ok(casted)
+}
+
 fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
     match name {
+        "__LIKE_ESCAPE" | "__ILIKE_ESCAPE" => {
+            if args.len() != 3 {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::like_escape",
+                    "LIKE ESCAPE requires 3 arguments"
+                ));
+            }
+            if args.iter().any(ScalarValue::is_null) {
+                return Ok(ScalarValue::Null);
+            }
+            let esc_str = args[2].to_string();
+            let mut chars = esc_str.chars();
+            let esc_char = match (chars.next(), chars.next()) {
+                (None, _) => None, // Empty ESCAPE '' disables escaping (PostgreSQL standard)
+                (Some(c), None) => Some(c),
+                _ => {
+                    return Err(dql_err!(
+                        ErrorCode::ExecutionError,
+                        "fn::like_escape",
+                        "invalid escape string: escape string must be empty or one character"
+                    ));
+                }
+            };
+            Ok(ScalarValue::Bool(like_match_with_escape(
+                &args[0].to_string(),
+                &args[1].to_string(),
+                esc_char,
+                name == "__ILIKE_ESCAPE",
+            )))
+        }
         "VERSION" => Ok(ScalarValue::Text(
             concat!(
                 "DappsQL ",
@@ -3864,12 +4481,72 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
                 Ok(args[0].clone())
             }
         }
+        "GREATEST" => {
+            let mut best: Option<ScalarValue> = None;
+            for a in args {
+                if a.is_null() {
+                    continue;
+                }
+                match &best {
+                    None => best = Some(a.clone()),
+                    Some(cur) => {
+                        if a.compare(cur)? == Ordering::Greater {
+                            best = Some(a.clone());
+                        }
+                    }
+                }
+            }
+            Ok(best.unwrap_or(ScalarValue::Null))
+        }
+        "LEAST" => {
+            let mut best: Option<ScalarValue> = None;
+            for a in args {
+                if a.is_null() {
+                    continue;
+                }
+                match &best {
+                    None => best = Some(a.clone()),
+                    Some(cur) => {
+                        if a.compare(cur)? == Ordering::Less {
+                            best = Some(a.clone());
+                        }
+                    }
+                }
+            }
+            Ok(best.unwrap_or(ScalarValue::Null))
+        }
         "CONCAT" => {
             let mut out = String::new();
             for a in args {
                 if !a.is_null() {
                     out.push_str(&a.to_string());
                 }
+            }
+            Ok(ScalarValue::Text(out))
+        }
+        "CONCAT_WS" => {
+            let Some(sep_val) = args.first() else {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::concat_ws",
+                    "CONCAT_WS requires at least 1 argument"
+                ));
+            };
+            if sep_val.is_null() {
+                return Ok(ScalarValue::Null);
+            }
+            let sep = sep_val.to_string();
+            let mut out = String::new();
+            let mut first = true;
+            for a in &args[1..] {
+                if a.is_null() {
+                    continue;
+                }
+                if !first {
+                    out.push_str(&sep);
+                }
+                out.push_str(&a.to_string());
+                first = false;
             }
             Ok(ScalarValue::Text(out))
         }
@@ -3917,39 +4594,72 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
                 return Err(dql_err!(
                     ErrorCode::ExecutionError,
                     "fn::trim",
-                    "TRIM requires 1 arg"
+                    "TRIM requires 1 or 2 args"
                 ));
             };
             if v.is_null() {
                 return Ok(ScalarValue::Null);
             }
-            Ok(ScalarValue::Text(v.to_string().trim().to_string()))
+            let s = v.to_string();
+            if let Some(chars_val) = args.get(1) {
+                if chars_val.is_null() {
+                    return Ok(ScalarValue::Null);
+                }
+                let chars = chars_val.to_string();
+                Ok(ScalarValue::Text(
+                    s.trim_matches(|c| chars.contains(c)).to_string(),
+                ))
+            } else {
+                Ok(ScalarValue::Text(s.trim().to_string()))
+            }
         }
         "LTRIM" => {
             let Some(v) = args.first() else {
                 return Err(dql_err!(
                     ErrorCode::ExecutionError,
                     "fn::ltrim",
-                    "LTRIM requires 1 arg"
+                    "LTRIM requires 1 or 2 args"
                 ));
             };
             if v.is_null() {
                 return Ok(ScalarValue::Null);
             }
-            Ok(ScalarValue::Text(v.to_string().trim_start().to_string()))
+            let s = v.to_string();
+            if let Some(chars_val) = args.get(1) {
+                if chars_val.is_null() {
+                    return Ok(ScalarValue::Null);
+                }
+                let chars = chars_val.to_string();
+                Ok(ScalarValue::Text(
+                    s.trim_start_matches(|c| chars.contains(c)).to_string(),
+                ))
+            } else {
+                Ok(ScalarValue::Text(s.trim_start().to_string()))
+            }
         }
         "RTRIM" => {
             let Some(v) = args.first() else {
                 return Err(dql_err!(
                     ErrorCode::ExecutionError,
                     "fn::rtrim",
-                    "RTRIM requires 1 arg"
+                    "RTRIM requires 1 or 2 args"
                 ));
             };
             if v.is_null() {
                 return Ok(ScalarValue::Null);
             }
-            Ok(ScalarValue::Text(v.to_string().trim_end().to_string()))
+            let s = v.to_string();
+            if let Some(chars_val) = args.get(1) {
+                if chars_val.is_null() {
+                    return Ok(ScalarValue::Null);
+                }
+                let chars = chars_val.to_string();
+                Ok(ScalarValue::Text(
+                    s.trim_end_matches(|c| chars.contains(c)).to_string(),
+                ))
+            } else {
+                Ok(ScalarValue::Text(s.trim_end().to_string()))
+            }
         }
         "SUBSTR" | "SUBSTRING" => {
             if args.len() < 2 {
@@ -3963,16 +4673,31 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
                 return Ok(ScalarValue::Null);
             }
             let text = args[0].to_string();
-            // SQL standard SUBSTR is 1-indexed!
-            let start = args[1].as_i64().unwrap_or(1).max(1) as usize - 1;
-            let len = args
-                .get(2)
-                .and_then(|v| v.as_i64())
-                .map(|n| n.max(0) as usize)
-                .unwrap_or(usize::MAX);
-            Ok(ScalarValue::Text(
-                text.chars().skip(start).take(len).collect(),
-            ))
+            // SQL/PostgreSQL standard 1-indexed SUBSTRING handling start <= 0 accurately:
+            // e.g. SUBSTRING('hello', 0, 3) -> window [0, 3) clamped to [1, 3) -> 'he' (2 chars).
+            let start = args[1].as_i64().unwrap_or(1);
+            let skip = (start.max(1) - 1) as usize;
+            if let Some(len_val) = args.get(2) {
+                if len_val.is_null() {
+                    return Ok(ScalarValue::Null);
+                }
+                let len = len_val.as_i64().unwrap_or(0);
+                if len < 0 {
+                    return Err(dql_err!(
+                        ErrorCode::ExecutionError,
+                        "fn::substr",
+                        "negative substring length not allowed"
+                    ));
+                }
+                let end = start.saturating_add(len);
+                let lo = start.max(1);
+                let take = if end <= lo { 0 } else { (end - lo) as usize };
+                Ok(ScalarValue::Text(
+                    text.chars().skip(skip).take(take).collect(),
+                ))
+            } else {
+                Ok(ScalarValue::Text(text.chars().skip(skip).collect()))
+            }
         }
         "REPLACE" => {
             if args.len() < 3 {
@@ -4002,10 +4727,17 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
             if args[0].is_null() || args[1].is_null() {
                 return Ok(ScalarValue::Null);
             }
-            let n = args[1].as_i64().unwrap_or(0).max(0) as usize;
-            Ok(ScalarValue::Text(
-                args[0].to_string().chars().take(n).collect(),
-            ))
+            let s = args[0].to_string();
+            let n = args[1].as_i64().unwrap_or(0);
+            if n >= 0 {
+                Ok(ScalarValue::Text(s.chars().take(n as usize).collect()))
+            } else {
+                // PostgreSQL standard: LEFT(s, -k) returns all but the last |k| characters!
+                let chars: Vec<char> = s.chars().collect();
+                let drop_tail = n.unsigned_abs() as usize;
+                let keep = chars.len().saturating_sub(drop_tail);
+                Ok(ScalarValue::Text(chars[..keep].iter().collect()))
+            }
         }
         "RIGHT" => {
             if args.len() < 2 {
@@ -4020,9 +4752,129 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
             }
             let s = args[0].to_string();
             let chars: Vec<char> = s.chars().collect();
+            let n = args[1].as_i64().unwrap_or(0);
+            if n >= 0 {
+                let start = chars.len().saturating_sub(n as usize);
+                Ok(ScalarValue::Text(chars[start..].iter().collect()))
+            } else {
+                // PostgreSQL standard: RIGHT(s, -k) returns all but the first |k| characters!
+                let skip = (n.unsigned_abs() as usize).min(chars.len());
+                Ok(ScalarValue::Text(chars[skip..].iter().collect()))
+            }
+        }
+        "REPEAT" => {
+            if args.len() < 2 {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::repeat",
+                    "REPEAT requires 2 args"
+                ));
+            }
+            if args[0].is_null() || args[1].is_null() {
+                return Ok(ScalarValue::Null);
+            }
+            let s = args[0].to_string();
             let n = args[1].as_i64().unwrap_or(0).max(0) as usize;
-            let start = chars.len().saturating_sub(n);
-            Ok(ScalarValue::Text(chars[start..].iter().collect()))
+            if s.len().saturating_mul(n) > 16 * 1024 * 1024 {
+                return Err(dql_err!(
+                    ErrorCode::OutOfMemory,
+                    "fn::repeat",
+                    "REPEAT result exceeds maximum allowed length (16 MiB)"
+                ));
+            }
+            Ok(ScalarValue::Text(s.repeat(n)))
+        }
+        "REVERSE" => {
+            let Some(v) = args.first() else {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::reverse",
+                    "REVERSE requires 1 arg"
+                ));
+            };
+            if v.is_null() {
+                return Ok(ScalarValue::Null);
+            }
+            Ok(ScalarValue::Text(v.to_string().chars().rev().collect()))
+        }
+        "LPAD" | "RPAD" => {
+            if args.len() < 2 {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::pad",
+                    "{} requires 2 or 3 args",
+                    name
+                ));
+            }
+            if args[0].is_null() || args[1].is_null() || args.get(2).is_some_and(|v| v.is_null()) {
+                return Ok(ScalarValue::Null);
+            }
+            let s: Vec<char> = args[0].to_string().chars().collect();
+            let target = args[1].as_i64().unwrap_or(0).max(0) as usize;
+            if target <= s.len() {
+                return Ok(ScalarValue::Text(s[..target].iter().collect()));
+            }
+            let fill: Vec<char> = args
+                .get(2)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| " ".to_string())
+                .chars()
+                .collect();
+            if fill.is_empty() {
+                return Ok(ScalarValue::Text(s.into_iter().collect()));
+            }
+            let pad_len = target - s.len();
+            let mut pad = Vec::with_capacity(pad_len);
+            for i in 0..pad_len {
+                pad.push(fill[i % fill.len()]);
+            }
+            let mut out = String::with_capacity(target);
+            if name == "LPAD" {
+                out.extend(pad);
+                out.extend(s);
+            } else {
+                out.extend(s);
+                out.extend(pad);
+            }
+            Ok(ScalarValue::Text(out))
+        }
+        "SPLIT_PART" => {
+            if args.len() < 3 {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::split_part",
+                    "SPLIT_PART requires 3 args"
+                ));
+            }
+            if args.iter().any(ScalarValue::is_null) {
+                return Ok(ScalarValue::Null);
+            }
+            let s = args[0].to_string();
+            let delim = args[1].to_string();
+            let idx = args[2].as_i64().unwrap_or(0);
+            if idx == 0 {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::split_part",
+                    "field position must not be zero"
+                ));
+            }
+            let parts: Vec<&str> = if delim.is_empty() {
+                vec![s.as_str()]
+            } else {
+                s.split(&delim).collect()
+            };
+            let picked = if idx > 0 {
+                parts.get((idx - 1) as usize).copied().unwrap_or("")
+            } else {
+                let rev = idx.unsigned_abs() as usize;
+                if rev <= parts.len() {
+                    parts[parts.len() - rev]
+                } else {
+                    ""
+                }
+            };
+            Ok(ScalarValue::Text(picked.to_string()))
         }
         "POSITION" | "STRPOS" => {
             if args.len() < 2 {
@@ -4042,6 +4894,89 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
                 .map(|b| hay[..b].chars().count() as i64 + 1)
                 .unwrap_or(0);
             Ok(ScalarValue::Int64(pos))
+        }
+        "MOD" => {
+            if args.len() < 2 {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::mod",
+                    "MOD requires 2 args"
+                ));
+            }
+            if args[0].is_null() || args[1].is_null() {
+                return Ok(ScalarValue::Null);
+            }
+            numeric_binop(args[0].clone(), args[1].clone(), BinArith::Mod)
+        }
+        "SIGN" => {
+            let Some(v) = args.first() else {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::sign",
+                    "SIGN requires 1 arg"
+                ));
+            };
+            if v.is_null() {
+                return Ok(ScalarValue::Null);
+            }
+            let s = match v {
+                ScalarValue::Decimal(m, _) => m.signum() as i32,
+                _ => {
+                    let f = v.as_f64().ok_or_else(|| {
+                        dql_err!(ErrorCode::TypeError, "fn::sign", "numeric expected")
+                    })?;
+                    if f > 0.0 {
+                        1
+                    } else if f < 0.0 {
+                        -1
+                    } else {
+                        0
+                    }
+                }
+            };
+            Ok(ScalarValue::Int32(s))
+        }
+        "PI" => Ok(ScalarValue::Float64(std::f64::consts::PI)),
+        "TRUNC" => {
+            let Some(v) = args.first() else {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::trunc",
+                    "TRUNC requires 1-2 args"
+                ));
+            };
+            if v.is_null() {
+                return Ok(ScalarValue::Null);
+            }
+            let digits = args.get(1).and_then(|d| d.as_i64()).unwrap_or(0);
+            if let ScalarValue::Decimal(m, s) = v {
+                if digits >= 0 {
+                    let target = (digits as u64).min(crate::types::MAX_DECIMAL_SCALE as u64) as u8;
+                    if target >= *s {
+                        let nm = crate::types::decimal_rescale(*m, *s, target)?;
+                        return Ok(ScalarValue::Decimal(nm, target));
+                    }
+                    let diff = *s - target;
+                    let f = crate::types::pow10_i128(diff).unwrap_or(1);
+                    return Ok(ScalarValue::Decimal(*m / f, target));
+                }
+                let int_val = if *s == 0 {
+                    *m
+                } else {
+                    let f = crate::types::pow10_i128(*s).unwrap_or(1);
+                    *m / f
+                };
+                let k = (-digits).min(crate::types::MAX_DECIMAL_PRECISION as i64) as u8;
+                let Some(factor) = crate::types::pow10_i128(k) else {
+                    return Ok(ScalarValue::Decimal(0, 0));
+                };
+                return Ok(ScalarValue::Decimal((int_val / factor) * factor, 0));
+            }
+            let f = v
+                .as_f64()
+                .ok_or_else(|| dql_err!(ErrorCode::TypeError, "fn::trunc", "numeric expected"))?;
+            let factor = 10_f64.powi(digits as i32);
+            Ok(ScalarValue::Float64((f * factor).trunc() / factor))
         }
         "ABS" => {
             let Some(v) = args.first() else {
@@ -4195,11 +5130,17 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
             if v.is_null() {
                 return Ok(ScalarValue::Null);
             }
-            Ok(ScalarValue::Float64(
-                v.as_f64()
-                    .ok_or_else(|| dql_err!(ErrorCode::TypeError, "fn::sqrt", "numeric expected"))?
-                    .sqrt(),
-            ))
+            let x = v
+                .as_f64()
+                .ok_or_else(|| dql_err!(ErrorCode::TypeError, "fn::sqrt", "numeric expected"))?;
+            if x < 0.0 {
+                return Err(dql_err!(
+                    ErrorCode::MathDomainError,
+                    "fn::sqrt",
+                    "cannot take square root of a negative number"
+                ));
+            }
+            Ok(ScalarValue::Float64(x.sqrt()))
         }
         "POWER" | "POW" => {
             if args.len() < 2 {
@@ -4227,16 +5168,57 @@ fn eval_function(name: &str, args: &[ScalarValue]) -> DqlResult<ScalarValue> {
             if v.is_null() {
                 return Ok(ScalarValue::Null);
             }
-            Ok(ScalarValue::Float64(v.as_f64().unwrap_or(0.0).ln()))
+            let x = v
+                .as_f64()
+                .ok_or_else(|| dql_err!(ErrorCode::TypeError, "fn::ln", "numeric expected"))?;
+            if x <= 0.0 {
+                return Err(dql_err!(
+                    ErrorCode::MathDomainError,
+                    "fn::ln",
+                    "cannot take logarithm of zero or a negative number"
+                ));
+            }
+            Ok(ScalarValue::Float64(x.ln()))
         }
         "LOG" => {
-            let v = args.first().ok_or_else(|| {
-                dql_err!(ErrorCode::ExecutionError, "fn::log", "LOG requires 1 arg")
-            })?;
-            if v.is_null() {
+            if args.is_empty() || args.len() > 2 {
+                return Err(dql_err!(
+                    ErrorCode::ExecutionError,
+                    "fn::log",
+                    "LOG requires 1 or 2 args"
+                ));
+            }
+            if args.iter().any(ScalarValue::is_null) {
                 return Ok(ScalarValue::Null);
             }
-            Ok(ScalarValue::Float64(v.as_f64().unwrap_or(0.0).log10()))
+            if args.len() == 1 {
+                let x = args[0]
+                    .as_f64()
+                    .ok_or_else(|| dql_err!(ErrorCode::TypeError, "fn::log", "numeric expected"))?;
+                if x <= 0.0 {
+                    return Err(dql_err!(
+                        ErrorCode::MathDomainError,
+                        "fn::log",
+                        "cannot take logarithm of zero or a negative number"
+                    ));
+                }
+                Ok(ScalarValue::Float64(x.log10()))
+            } else {
+                let base = args[0]
+                    .as_f64()
+                    .ok_or_else(|| dql_err!(ErrorCode::TypeError, "fn::log", "numeric expected"))?;
+                let x = args[1]
+                    .as_f64()
+                    .ok_or_else(|| dql_err!(ErrorCode::TypeError, "fn::log", "numeric expected"))?;
+                if base <= 0.0 || base == 1.0 || x <= 0.0 {
+                    return Err(dql_err!(
+                        ErrorCode::MathDomainError,
+                        "fn::log",
+                        "cannot take logarithm with invalid base or non-positive argument"
+                    ));
+                }
+                Ok(ScalarValue::Float64(x.log(base)))
+            }
         }
         "EXP" => {
             let v = args.first().ok_or_else(|| {
@@ -4403,28 +5385,72 @@ fn vector_cosine_distance(a: &ScalarValue, b: &ScalarValue) -> DqlResult<ScalarV
     Ok(ScalarValue::Float64(1.0 - (dot / denom)))
 }
 
-/// Linear-time O(N*M) iterative SQL LIKE / ILIKE matcher (immune to exponential ReDoS backtracking!).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LikeTok {
+    AnySeq,
+    AnyOne,
+    Lit(char),
+}
+
+/// Linear-time O(N*M) iterative SQL LIKE / ILIKE matcher with PostgreSQL default `\` escape
+/// (immune to exponential ReDoS backtracking!).
 pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    like_match_with_escape(text, pattern, Some('\\'), case_insensitive)
+}
+
+/// Linear-time O(N*M) iterative SQL LIKE / ILIKE matcher supporting custom `ESCAPE` character.
+pub fn like_match_with_escape(
+    text: &str,
+    pattern: &str,
+    escape: Option<char>,
+    case_insensitive: bool,
+) -> bool {
     let t: Vec<char> = if case_insensitive {
         text.to_lowercase().chars().collect()
     } else {
         text.chars().collect()
     };
-    let p: Vec<char> = if case_insensitive {
+    let raw_p: Vec<char> = if case_insensitive {
         pattern.to_lowercase().chars().collect()
     } else {
         pattern.chars().collect()
     };
+    let esc_folded = escape.map(|c| {
+        if case_insensitive {
+            c.to_lowercase().next().unwrap_or(c)
+        } else {
+            c
+        }
+    });
+
+    let mut p = Vec::with_capacity(raw_p.len());
+    let mut idx = 0;
+    while idx < raw_p.len() {
+        let ch = raw_p[idx];
+        if esc_folded == Some(ch) && idx + 1 < raw_p.len() {
+            p.push(LikeTok::Lit(raw_p[idx + 1]));
+            idx += 2;
+        } else if ch == '%' {
+            p.push(LikeTok::AnySeq);
+            idx += 1;
+        } else if ch == '_' {
+            p.push(LikeTok::AnyOne);
+            idx += 1;
+        } else {
+            p.push(LikeTok::Lit(ch));
+            idx += 1;
+        }
+    }
 
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == LikeTok::AnyOne || p[pi] == LikeTok::Lit(t[ti])) {
             ti += 1;
             pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        } else if pi < p.len() && p[pi] == LikeTok::AnySeq {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
@@ -4436,7 +5462,7 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '%' {
+    while pi < p.len() && p[pi] == LikeTok::AnySeq {
         pi += 1;
     }
     pi == p.len()

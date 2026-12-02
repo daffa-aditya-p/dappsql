@@ -348,6 +348,30 @@ impl PageStore for DiskPageStore {
         let count = self.page_count();
         (1..=count).collect()
     }
+
+    fn truncate_pages(&self, new_page_count: u32) -> DqlResult<()> {
+        let new_len = new_page_count as u64 * self.page_size as u64;
+        self.file.set_len(new_len).map_err(|err| {
+            dql_err!(
+                ErrorCode::IoError,
+                "disk_page_store::truncate_pages",
+                "ftruncate to {} bytes failed: {}",
+                new_len,
+                err
+            )
+        })?;
+        self.file.sync_data().map_err(|err| {
+            dql_err!(
+                ErrorCode::IoError,
+                "disk_page_store::truncate_pages",
+                "fdatasync after truncate failed: {}",
+                err
+            )
+        })?;
+        self.next_page_id
+            .store(new_page_count + 1, Ordering::Release);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

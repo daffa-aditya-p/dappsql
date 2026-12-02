@@ -204,25 +204,27 @@ fn main() -> DqlResult<()> {
 
 ### Storage and Buffer Pool
 
-Heap tables are stored as fixed-size slotted pages (default 8 KiB) with a 40-byte little-endian header containing the 64-bit page LSN and a CRC32C checksum. Checksums dispatch at runtime to x86_64 SSE4.2 (`_mm_crc32_u64`) or AArch64 ARMv8 CRC (`__crc32cd`), falling back to slicing-by-8 elsewhere.
+Heap tables are stored as fixed-size slotted pages (default 8 KiB) with a 40-byte little-endian header containing the 64-bit page LSN and a CRC32C checksum. Checksums dispatch at runtime to x86_64 SSE4.2 (`_mm_crc32_u64`) or AArch64 ARMv8 CRC (`__crc32cd`), falling back to slicing-by-8 elsewhere. Rows larger than a single page's inline capacity automatically spill across WAL-logged `PageType::Overflow` chains (TOAST-style out-of-line storage) with a 32-byte inline MVCC stub, supporting arbitrary multi-hundred-KB `TEXT` and `BYTEA` values.
 
-Deleted slots are tombstoned and reused on later inserts. When a page runs out of contiguous free space despite having fragmented dead space, `SlottedPage::compact` packs live tuples in place without changing existing `slot_id` indices, keeping B+Tree `(page_id, slot_id)` pointers intact.
+Deleted slots are tombstoned and reused on later inserts. When a page runs out of contiguous free space despite having fragmented dead space, `SlottedPage::compact` packs live tuples in place without changing existing `slot_id` indices, keeping B+Tree `(page_id, slot_id)` pointers intact. Empty heap pages reclaimed by `VACUUM`, `TRUNCATE`, `DROP TABLE`, or `VACUUM FULL` are returned to a free-page pool (lowest page ID reused first) and trailing unused pages are truncated directly off `pages.db`.
 
-Each tuple begins with a 24-byte MVCC header (`xmin`, `xmax`, `cmin`, `cmax`). Scans check visibility from those 24 bytes before touching the payload, and `RecordSchema::decode_projected_cols` skips columns that the query does not need.
+Each tuple begins with a 24-byte MVCC header (`xmin`, `xmax`, `cmin`, `cmax`) followed by a self-describing v2 column count so `ALTER TABLE ADD COLUMN` (including `DEFAULT` values and crossing 8-column NULL bitmap boundaries) works without corrupting existing rows. Scans check visibility from those 24 bytes before touching the payload, and `RecordSchema::decode_projected_cols` skips columns that the query does not need.
 
 `ShardedBufferPool` partitions frames across 32 independent `RwLock` shards backed by positional I/O (`pread`/`pwrite` on Unix, Win32 `seek_read`/`seek_write` on Windows) in `DiskPageStore`. Resident cache hits update `AtomicU64` LRU-2 timestamps under shared read locks so concurrent readers do not serialize on a single pool latch.
 
 ### WAL and Crash Recovery
 
-Modifications append records to `dappsql.wal` in memory buffers and flush via `fdatasync` on `COMMIT` or `CHECKPOINT`. On startup, `Database::open` runs 3-phase ARIES recovery directly into the buffer pool:
+Modifications append records to `dappsql.wal` in memory buffers and flush via `fdatasync` on `COMMIT` or `CHECKPOINT`. On startup, `Database::open` installs the WAL-before-data eviction barrier first and runs 3-phase ARIES recovery directly into the sharded buffer pool:
 
-1. **Analysis** scans from the last checkpoint to reconstruct active transactions and dirty pages, truncating any torn tail record whose checksum fails.
-2. **Redo** replays missing page updates where `page.lsn < record.lsn`.
+1. **Analysis** scans from the last Checkpoint v2 (which carries the MVCC CLOG watermark and aborted-transaction list) to reconstruct active transactions and dirty pages, truncating any torn tail record whose checksum fails.
+2. **Redo** replays missing page updates (`PageInit`, `OverflowWrite`, `Insert`, `Update`, `Delete`, `Clr`, `PageVacuum`) where `page.lsn < record.lsn`, cleanly recovering uninitialized all-zero sparse holes left by out-of-order dirty-page evictions when the working set exceeds the buffer pool while preserving CRC32C bit-flip detection on non-zero pages.
 3. **Undo** rolls back uncommitted transactions in reverse LSN order and emits Compensation Log Records (CLRs).
+
+Running `CHECKPOINT` flushes dirty pages, writes LSN-stamped B+Tree index snapshots, persists `catalog.bin`, and atomically truncates `dappsql.wal` down to a single Checkpoint v2 record when no transactions are active.
 
 ### MVCC and Transactions
 
-Transactions support `READ COMMITTED` and `REPEATABLE READ` isolation, `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT`, first-writer-wins write-conflict detection, and `VACUUM` for dead tuple reclamation. Readers acquire shared locks and run concurrently with other readers; writers coordinate through a writer gate.
+Transactions support `READ COMMITTED` and `REPEATABLE READ` isolation, PostgreSQL-compatible abort-on-error (`25P02`) with `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT` recovery, atomic multi-statement batches, transactional DDL (`CREATE`/`ALTER`/`DROP TABLE`, `TRUNCATE`, `CREATE`/`DROP INDEX` inside `BEGIN ... COMMIT/ROLLBACK`), first-writer-wins write-conflict detection, `VACUUM`, and `VACUUM FULL`. Readers acquire shared locks and run concurrently with other readers; writers coordinate through a writer gate.
 
 ### B+Tree Indexes
 
@@ -232,26 +234,27 @@ Running `CHECKPOINT` flushes dirty pages and writes CRC32C-verified index snapsh
 
 ### Planner and Execution
 
-The planner resolves column references to static positional indices (`BoundExpr::Column(usize)`) and caches compiled plans per SQL string in `QueryPlanCache` (automatically invalidated whenever DDL or `ANALYZE` bumps `catalog_version`). Optimization passes include:
+The parser enforces bounded expression nesting and flat chain limits (`54001`) to guard against stack-overflow inputs. The planner resolves column references to static positional indices (`BoundExpr::Column(usize)`) and caches compiled plans per SQL string in `QueryPlanCache` (automatically invalidated whenever DDL or `ANALYZE` bumps `catalog_version`). Optimization passes include:
 
-- constant folding and boolean simplification
-- predicate pushdown through joins
+- constant folding, boolean simplification, and cross-type literal coercion
+- predicate pushdown through joins (including single-side `JOIN ... ON` predicates pushed to `IndexScan`)
 - top-down projection pruning across scans, joins, aggregates, window operators, and sorts (`COUNT(*)` prunes down to an empty projection list)
 - cost-based B+Tree index selection (point, range, `BETWEEN`, `IN`, composite prefixes)
-- `Sort` + `Limit` fusion into a bounded `TopN` heap
+- `Sort` + `Limit` fusion into a bounded `TopN` heap and `LIMIT` early-termination propagation into joins
+- fused streaming aggregates directly over non-equi `NestedLoopJoin` (O(1) join memory) plus a configurable `max_query_memory` guard (`53200`)
 
-Execution operates on 2048-row columnar `DataBatch` blocks with zero-copy selection vectors. Table scans above 32 pages run across worker threads using 16-page morsel stealing and worker-local vector reuse. Vectorized kernels handle filters and global `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, hash joins and group-by aggregations use `FxHashMap`, and `Sort` spills sorted runs to temporary files for K-way merge sort whenever buffered rows exceed `work_mem`.
+Execution operates on 2048-row columnar `DataBatch` blocks with zero-copy selection vectors, honoring `SET statement_timeout` and live PostgreSQL wire `CancelRequest` (`57014`). Table scans above 32 pages run across worker threads using 16-page morsel stealing and worker-local vector reuse. Vectorized kernels handle filters and global `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, hash joins and group-by aggregations use `FxHashMap`, and `Sort` spills sorted runs to temporary files for K-way merge sort whenever buffered rows exceed `work_mem`, following PostgreSQL `NULLS FIRST`/`NULLS LAST` ordering across all sort, Top-N, spill, and window paths.
 
 ## SQL Support
 
 | Area | Supported |
 |---|---|
-| Data types | `INT8`/`TINYINT`, `INT16`/`SMALLINT`/`SMALLSERIAL`, `INT32`/`INT`/`SERIAL`, `INT64`/`BIGINT`/`BIGSERIAL` (checked width overflow `22003`), `NUMERIC(p, s)`/`DECIMAL(p, s)` (exact 128-bit fixed-point), `FLOAT32`/`REAL`, `FLOAT64`/`DOUBLE`, `BOOL`, `TEXT`/`VARCHAR`/`JSON`/`JSONB`, `BYTES`/`BYTEA`, `DATE`, `TIMESTAMP`, `UUID`, `VECTOR(n)` (`<->`, `<=>`) |
-| Queries | `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL` joins, `WITH` (CTEs), `UNION`/`INTERSECT`/`EXCEPT`, correlated and uncorrelated `IN`/`EXISTS`/scalar/derived subqueries, `GROUP BY`/`HAVING`, `ORDER BY`/`LIMIT`/`OFFSET` (and MySQL `LIMIT offset, count`), `DISTINCT`, `CASE`, `CAST`, `COALESCE`/`IFNULL`/`NULLIF`, `LIKE`/`ILIKE`, `nextval`/`currval`/`setval` |
+| Data types | `INT8`/`TINYINT`, `INT16`/`SMALLINT`/`SMALLSERIAL`, `INT32`/`INT`/`SERIAL`, `INT64`/`BIGINT`/`BIGSERIAL` (checked width overflow `22003`), `NUMERIC(p, s)`/`DECIMAL(p, s)` (exact 128-bit fixed-point), `FLOAT32`/`REAL`, `FLOAT64`/`DOUBLE`, `BOOL`, `TEXT`/`VARCHAR(n)`/`CHAR(n)` (length-enforced `22001` & cast truncation)/`JSON`/`JSONB`, `BYTES`/`BYTEA` (TOAST overflow >8 KiB), `DATE`/`TIMESTAMP` (strict calendar validation `22008`), `UUID`, `VECTOR(n)` (`<->`, `<=>`) |
+| Queries | `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS` joins, `WITH` (CTEs), `UNION`/`INTERSECT`/`EXCEPT`, correlated and uncorrelated `IN`/`EXISTS`/scalar/derived subqueries, `GROUP BY`/`HAVING`, `ORDER BY` (expressions, ordinal positions, `ASC`/`DESC` `NULLS FIRST`/`LAST`), `LIMIT`/`OFFSET` (and MySQL `LIMIT offset, count`), `DISTINCT`, `CASE`, `CAST`, `COALESCE`/`IFNULL`/`IF`/`NULLIF`, `LIKE`/`ILIKE ... ESCAPE`, `TRIM`/`LTRIM`/`RTRIM`/`SUBSTRING`/`LEFT`/`RIGHT`/`LPAD`/`RPAD`/`SPLIT_PART`/`CONCAT_WS`/`REVERSE`/`REPEAT`, `GREATEST`/`LEAST`/`MOD`/`SIGN`/`PI`/`TRUNC`, `nextval`/`currval`/`setval`, `LAST_INSERT_ID()`, Unicode unquoted identifiers |
 | Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, partition and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` with `OVER (PARTITION BY ... ORDER BY ...)` |
-| DML & DDL | `CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX`, `AUTO_INCREMENT`, `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY` (`ON DELETE`/`ON UPDATE` `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), `NOT NULL`, `DEFAULT`, `CHECK` (column and table-level), `INSERT IGNORE`, `ON CONFLICT ... DO NOTHING\|DO UPDATE SET`, `ON DUPLICATE KEY UPDATE` (`VALUES(col)`), `REPLACE INTO`, `UPDATE`, `DELETE`, `RETURNING`, exact SQLSTATEs (`23502`/`23503`/`23505`/`23514`/`22003`/`22012`/`3D000`) |
+| DML & DDL | Transactional `CREATE`/`ALTER`/`DROP TABLE`, `TRUNCATE TABLE`, `CREATE`/`DROP INDEX`, `AUTO_INCREMENT`, MySQL table options (`ENGINE=...`, `DEFAULT CHARSET=...`), `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY` (`ON DELETE`/`ON UPDATE` `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), `NOT NULL`, `DEFAULT`, `CHECK` (column and table-level), `INSERT IGNORE`, `ON CONFLICT ... DO NOTHING\|DO UPDATE SET`, `ON DUPLICATE KEY UPDATE` (`VALUES(col)`), `REPLACE INTO`, `UPDATE`, `DELETE`, `RETURNING`, exact SQLSTATEs (`22001`/`22003`/`22008`/`22012`/`2201E`/`23502`/`23503`/`23505`/`23514`/`25P02`/`3D000`/`42601`/`42P01`/`53200`/`54001`/`57014`) |
 | Users & Auth | `CREATE`/`ALTER`/`DROP USER\|ROLE`, `IDENTIFIED BY`/`PASSWORD`, `ROLE SUPERADMIN\|ADMIN\|READWRITE\|READONLY`, `LOCK`/`UNLOCK`, `GRANT`/`REVOKE`, `SHOW USERS`, `CURRENT_USER`, `dql_catalog.dql_users`, RFC 7677 `SCRAM-SHA-256` |
-| Transactions & ops | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM`, `CHECKPOINT`, `SET`/`SHOW`/`DISCARD`, `dql_catalog.*` system tables |
+| Transactions & ops | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM [FULL]`, `CHECKPOINT`, `SET statement_timeout`/`SHOW`/`DISCARD`, wire `CancelRequest`, `dql_catalog.*` system tables |
 
 ## Benchmarks
 
@@ -291,6 +294,7 @@ Key fields on `DatabaseConfig` (`src/config.rs`):
 | `buffer_pool_size` | `128 MiB` | Divided across `buffer_pool_shards` |
 | `buffer_pool_shards` | `32` | Must be a power of two |
 | `work_mem` | `64 MiB` | Memory budget before `Sort` spills runs to disk |
+| `max_query_memory` | `256 MiB` | Per-query materialization memory guard (`53200`; `0` disables) |
 | `parallel_workers` | `0` | `0` auto-detects CPU cores via `available_parallelism` |
 | `wal_sync_on_commit` | `true` | Calls `fdatasync` on every `COMMIT` when enabled |
 | `vector_batch_size` | `2048` | Rows per columnar `DataBatch` |
@@ -303,9 +307,9 @@ When opened with `--data <dir>`, DappsQL writes:
 
 ```text
 <dir>/
-  catalog.bin          atomic catalog v3 snapshot (tables, constraints, indexes, sequences, SCRAM users; mode 0600 on Unix)
-  pages.db             fixed-size slotted heap pages
-  dappsql.wal          write-ahead log with per-record CRC32C
+  catalog.bin          atomic catalog v4 snapshot (tables, constraints, defaults, sequences, SCRAM users; mode 0600 on Unix)
+  pages.db             fixed-size slotted heap and TOAST overflow pages (truncated on VACUUM FULL / TRUNCATE)
+  dappsql.wal          write-ahead log with per-record CRC32C (truncated to Checkpoint v2 on CHECKPOINT)
   indexes/<name>.idx   LSN-stamped B+Tree snapshots written on CHECKPOINT
 ```
 
@@ -317,23 +321,24 @@ src/
   auth.rs                pure-Rust SHA-256, HMAC, PBKDF2, SCRAM-SHA-256, RBAC roles, AuthThrottle
   checksum.rs            SSE4.2 / ARMv8 / slicing-by-8 CRC32C and FxHashMap
   config.rs              DatabaseConfig and validation
-  catalog.rs             schema metadata, constraints, sequences, users, catalog v3 persistence
-  engine.rs              Database, Session, RBAC enforcement, parallel scans, DML/DDL, FK actions
-  mvcc.rs                snapshots, CLOG, savepoints, VACUUM horizon
-  wal.rs                 WAL writer, group commit, 3-phase ARIES recovery
-  planner.rs             binding, CBO, projection pruning, correlated subqueries, param inference
-  types.rs               DataType, ScalarValue, exact Decimal, CompositeKey, date/time/UUID/vector
-  sql/                   UTF-8 lexer, AST, recursive-descent parser
-  storage/               SlottedPage, MVCC record codec, DiskPageStore, ShardedBufferPool
+  catalog.rs             schema metadata, constraints, sequences, users, catalog v4 persistence
+  engine.rs              Database, Session, RBAC enforcement, parallel scans, DML/DDL, TOAST, FK actions
+  mvcc.rs                snapshots, CLOG watermark, savepoints, VACUUM horizon
+  wal.rs                 WAL writer, group commit, Checkpoint v2 truncation, 3-phase ARIES recovery
+  planner.rs             binding, CBO, join pushdown, projection pruning, correlated subqueries, param inference
+  types.rs               DataType, ScalarValue, exact Decimal, CompositeKey, strict date/time/UUID/vector
+  sql/                   UTF-8 lexer, AST, depth-bounded recursive-descent parser
+  storage/               SlottedPage, TOAST overflow pages, MVCC record v2 codec, DiskPageStore, ShardedBufferPool
   index/                 BPlusTree, ConcurrentBPlusTree, .idx persistence
-  execution/             vectorized operators, window functions, external spill sort
-  protocol/              PostgreSQL wire protocol v3 server (SCRAM-SHA-256 + text/binary extended query)
+  execution/             vectorized operators, streaming NLJ agg, window functions, external spill sort
+  protocol/              PostgreSQL wire protocol v3 server (SCRAM-SHA-256, text/binary extended query, CancelRequest)
 tests/
   integration.rs         end-to-end SQL, MVCC, ARIES recovery, PG wire, CLI, spill sort tests
   crash_recovery.rs      heavy UPDATE, VACUUM, crash-cycle, and real SIGKILL torture tests
   correctness.rs         index differential oracle, catalog persistence, FK actions, SERIAL, correlated subqueries
   auth.rs                SCRAM-SHA-256 TCP wire, RBAC hierarchy, live revocation, Catalog v3 & CLI auth tests
   v032_fixes.rs          exact NUMERIC, checked int overflow, exact SQLSTATEs, binary PG wire, MySQL syntax tests
+  v033_fixes.rs          small-pool SIGKILL eviction, ALTER TABLE, parser/join guards, txn DDL, TOAST, VACUUM FULL, WAL truncation, cancel/timeout
 docs/
   page-format.md         binary page, MVCC tuple, and .idx layout
   wal-format.md          binary WAL record format and ARIES phases
@@ -355,9 +360,9 @@ Detailed format notes live in [docs/page-format.md](docs/page-format.md), [docs/
 ## Known Limitations
 
 - Concurrent readers scale across cores, but write transactions serialize behind an engine-level write gate.
-- `dappsql.wal` grows by append rather than recycling pre-allocated WAL segments, which limits single-statement durable `fsync` write throughput relative to PostgreSQL.
+- `dappsql.wal` truncates cleanly on `CHECKPOINT`, but between checkpoints it appends to a single growing file rather than recycling pre-allocated WAL segments, which limits single-statement durable `fsync` write throughput relative to PostgreSQL.
 - B+Tree indexes reside in memory and persist via checkpoint snapshots rather than paging through the buffer pool, so index data must fit in RAM.
-- `PgWireServer` authenticates via SCRAM-SHA-256, enforces RBAC, and supports full text and binary Extended Query Protocol v3, but does not yet terminate TLS natively. For public networks, place DappsQL behind a TLS proxy (e.g. stunnel, Envoy, WireGuard, or Tailscale) until native opt-in TLS lands in v0.4.0.
+- `PgWireServer` authenticates via SCRAM-SHA-256, enforces RBAC, supports full text and binary Extended Query Protocol v3, and handles `CancelRequest`, but does not yet terminate TLS natively. For public networks, place DappsQL behind a TLS proxy (e.g. stunnel, Envoy, WireGuard, or Tailscale) until native opt-in TLS lands in v0.4.0.
 - Morsel-driven parallelism currently covers sequential scans; hash joins and hash aggregations execute single-threaded over batches.
 
 ## Testing

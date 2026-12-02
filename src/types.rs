@@ -384,6 +384,236 @@ impl ScalarValue {
         }
     }
 
+    /// Direction-aware total ordering where `nulls_first` strictly controls NULL placement
+    /// regardless of ASC/DESC (so `DESC` only reverses non-NULL ordering, never flipping NULLs).
+    #[inline]
+    pub fn compare_directed(
+        &self,
+        other: &Self,
+        desc: bool,
+        nulls_first: bool,
+    ) -> DqlResult<Ordering> {
+        match (self.is_null(), other.is_null()) {
+            (true, true) => Ok(Ordering::Equal),
+            (true, false) => Ok(if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }),
+            (false, true) => Ok(if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }),
+            (false, false) => {
+                let ord = self.compare(other)?;
+                Ok(if desc { ord.reverse() } else { ord })
+            }
+        }
+    }
+
+    /// Compact binary serialization for catalog persistence (e.g. `ADD COLUMN ... DEFAULT`).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Null => out.push(0),
+            Self::Bool(v) => {
+                out.push(1);
+                out.push(u8::from(*v));
+            }
+            Self::Int8(v) => {
+                out.push(2);
+                out.push(*v as u8);
+            }
+            Self::Int16(v) => {
+                out.push(3);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Self::Int32(v) => {
+                out.push(4);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Self::Int64(v) => {
+                out.push(5);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Self::Float32(v) => {
+                out.push(6);
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            Self::Float64(v) => {
+                out.push(7);
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            Self::Decimal(m, s) => {
+                out.push(8);
+                out.extend_from_slice(&m.to_le_bytes());
+                out.push(*s);
+            }
+            Self::Text(s) => {
+                out.push(9);
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            Self::Bytes(b) => {
+                out.push(10);
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            Self::Date(d) => {
+                out.push(11);
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            Self::Timestamp(ts) => {
+                out.push(12);
+                out.extend_from_slice(&ts.to_le_bytes());
+            }
+            Self::Uuid(u) => {
+                out.push(13);
+                out.extend_from_slice(u);
+            }
+            Self::Vector(v) => {
+                out.push(14);
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                for f in v {
+                    out.extend_from_slice(&f.to_bits().to_le_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn decode_binary(bytes: &[u8]) -> DqlResult<(Self, usize)> {
+        if bytes.is_empty() {
+            return Err(crate::dql_err!(
+                ErrorCode::StorageError,
+                "scalar::decode_binary",
+                "truncated scalar value"
+            ));
+        }
+        let need = |n: usize| -> DqlResult<()> {
+            if bytes.len() < n {
+                return Err(crate::dql_err!(
+                    ErrorCode::StorageError,
+                    "scalar::decode_binary",
+                    "truncated scalar payload"
+                ));
+            }
+            Ok(())
+        };
+        match bytes[0] {
+            0 => Ok((Self::Null, 1)),
+            1 => {
+                need(2)?;
+                Ok((Self::Bool(bytes[1] != 0), 2))
+            }
+            2 => {
+                need(2)?;
+                Ok((Self::Int8(bytes[1] as i8), 2))
+            }
+            3 => {
+                need(3)?;
+                Ok((Self::Int16(i16::from_le_bytes([bytes[1], bytes[2]])), 3))
+            }
+            4 => {
+                need(5)?;
+                Ok((
+                    Self::Int32(i32::from_le_bytes(bytes[1..5].try_into().unwrap())),
+                    5,
+                ))
+            }
+            5 => {
+                need(9)?;
+                Ok((
+                    Self::Int64(i64::from_le_bytes(bytes[1..9].try_into().unwrap())),
+                    9,
+                ))
+            }
+            6 => {
+                need(5)?;
+                Ok((
+                    Self::Float32(f32::from_bits(u32::from_le_bytes(
+                        bytes[1..5].try_into().unwrap(),
+                    ))),
+                    5,
+                ))
+            }
+            7 => {
+                need(9)?;
+                Ok((
+                    Self::Float64(f64::from_bits(u64::from_le_bytes(
+                        bytes[1..9].try_into().unwrap(),
+                    ))),
+                    9,
+                ))
+            }
+            8 => {
+                need(18)?;
+                let m = i128::from_le_bytes(bytes[1..17].try_into().unwrap());
+                Ok((Self::Decimal(m, bytes[17]), 18))
+            }
+            9 => {
+                need(5)?;
+                let len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                need(5 + len)?;
+                let s = std::str::from_utf8(&bytes[5..5 + len])
+                    .map_err(|_| {
+                        crate::dql_err!(
+                            ErrorCode::StorageError,
+                            "scalar::decode_binary",
+                            "invalid utf8"
+                        )
+                    })?
+                    .to_string();
+                Ok((Self::Text(s), 5 + len))
+            }
+            10 => {
+                need(5)?;
+                let len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                need(5 + len)?;
+                Ok((Self::Bytes(bytes[5..5 + len].to_vec()), 5 + len))
+            }
+            11 => {
+                need(5)?;
+                Ok((
+                    Self::Date(i32::from_le_bytes(bytes[1..5].try_into().unwrap())),
+                    5,
+                ))
+            }
+            12 => {
+                need(9)?;
+                Ok((
+                    Self::Timestamp(i64::from_le_bytes(bytes[1..9].try_into().unwrap())),
+                    9,
+                ))
+            }
+            13 => {
+                need(17)?;
+                let mut u = [0u8; 16];
+                u.copy_from_slice(&bytes[1..17]);
+                Ok((Self::Uuid(u), 17))
+            }
+            14 => {
+                need(5)?;
+                let dim = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                let total = 5 + dim.saturating_mul(4);
+                need(total)?;
+                let mut out = Vec::with_capacity(dim);
+                for i in 0..dim {
+                    let off = 5 + i * 4;
+                    out.push(f32::from_bits(u32::from_le_bytes(
+                        bytes[off..off + 4].try_into().unwrap(),
+                    )));
+                }
+                Ok((Self::Vector(out), total))
+            }
+            other => Err(crate::dql_err!(
+                ErrorCode::StorageError,
+                "scalar::decode_binary",
+                "unknown scalar tag {}",
+                other
+            )),
+        }
+    }
+
     /// Coerce a literal or computed value to a column's declared DataType (used on INSERT/UPDATE/CAST).
     pub fn cast_to(&self, target: &DataType) -> DqlResult<Self> {
         if self.is_null() {
@@ -1375,12 +1605,28 @@ pub fn cmp_i64_f64(i: i64, f: f64) -> Ordering {
     }
 }
 
+/// Exact number of days in Gregorian `(year, month)` accounting for leap years.
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// Parse YYYY-MM-DD to days since Unix epoch (1970-01-01).
 pub fn parse_iso_date(s: &str) -> DqlResult<i32> {
     let parts: Vec<&str> = s.trim().split('-').collect();
     if parts.len() != 3 {
         return Err(crate::dql_err!(
-            ErrorCode::TypeError,
+            ErrorCode::InvalidDatetime,
             "date::parse",
             "invalid ISO date '{}', expected YYYY-MM-DD",
             s
@@ -1388,7 +1634,7 @@ pub fn parse_iso_date(s: &str) -> DqlResult<i32> {
     }
     let y: i32 = parts[0].parse().map_err(|_| {
         crate::dql_err!(
-            ErrorCode::TypeError,
+            ErrorCode::InvalidDatetime,
             "date::parse",
             "invalid year in '{}'",
             s
@@ -1396,7 +1642,7 @@ pub fn parse_iso_date(s: &str) -> DqlResult<i32> {
     })?;
     let m: u32 = parts[1].parse().map_err(|_| {
         crate::dql_err!(
-            ErrorCode::TypeError,
+            ErrorCode::InvalidDatetime,
             "date::parse",
             "invalid month in '{}'",
             s
@@ -1404,17 +1650,18 @@ pub fn parse_iso_date(s: &str) -> DqlResult<i32> {
     })?;
     let d: u32 = parts[2].parse().map_err(|_| {
         crate::dql_err!(
-            ErrorCode::TypeError,
+            ErrorCode::InvalidDatetime,
             "date::parse",
             "invalid day in '{}'",
             s
         )
     })?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let max_day = days_in_month(y, m);
+    if max_day == 0 || d < 1 || d > max_day {
         return Err(crate::dql_err!(
-            ErrorCode::TypeError,
+            ErrorCode::InvalidDatetime,
             "date::parse",
-            "date out of range '{}'",
+            "date/time field value out of range: '{}'",
             s
         ));
     }
@@ -1465,11 +1712,26 @@ pub fn parse_iso_timestamp(s: &str) -> DqlResult<i64> {
     let days = parse_iso_date(date_part)?;
     let time_clean = time_part.trim_end_matches('Z');
     let (hms, frac_us) = if let Some((h, frac)) = time_clean.split_once('.') {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(crate::dql_err!(
+                ErrorCode::InvalidDatetime,
+                "timestamp::parse",
+                "invalid fractional seconds in '{}'",
+                s
+            ));
+        }
         let mut padded = frac.chars().take(6).collect::<String>();
         while padded.len() < 6 {
             padded.push('0');
         }
-        let us: i64 = padded.parse().unwrap_or(0);
+        let us: i64 = padded.parse().map_err(|_| {
+            crate::dql_err!(
+                ErrorCode::InvalidDatetime,
+                "timestamp::parse",
+                "invalid fractional seconds in '{}'",
+                s
+            )
+        })?;
         (h, us)
     } else {
         (time_clean, 0)
@@ -1477,15 +1739,44 @@ pub fn parse_iso_timestamp(s: &str) -> DqlResult<i64> {
     let parts: Vec<&str> = hms.split(':').collect();
     if parts.len() != 3 {
         return Err(crate::dql_err!(
-            ErrorCode::TypeError,
+            ErrorCode::InvalidDatetime,
             "timestamp::parse",
             "invalid timestamp '{}'",
             s
         ));
     }
-    let h: i64 = parts[0].parse().unwrap_or(0);
-    let m: i64 = parts[1].parse().unwrap_or(0);
-    let sec: i64 = parts[2].parse().unwrap_or(0);
+    let h: i64 = parts[0].parse().map_err(|_| {
+        crate::dql_err!(
+            ErrorCode::InvalidDatetime,
+            "timestamp::parse",
+            "invalid hour in '{}'",
+            s
+        )
+    })?;
+    let m: i64 = parts[1].parse().map_err(|_| {
+        crate::dql_err!(
+            ErrorCode::InvalidDatetime,
+            "timestamp::parse",
+            "invalid minute in '{}'",
+            s
+        )
+    })?;
+    let sec: i64 = parts[2].parse().map_err(|_| {
+        crate::dql_err!(
+            ErrorCode::InvalidDatetime,
+            "timestamp::parse",
+            "invalid second in '{}'",
+            s
+        )
+    })?;
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) || !(0..=59).contains(&sec) {
+        return Err(crate::dql_err!(
+            ErrorCode::InvalidDatetime,
+            "timestamp::parse",
+            "date/time field value out of range: '{}'",
+            s
+        ));
+    }
     Ok(days as i64 * 86_400_000_000 + (h * 3600 + m * 60 + sec) * 1_000_000 + frac_us)
 }
 

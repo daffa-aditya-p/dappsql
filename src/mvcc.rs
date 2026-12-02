@@ -80,6 +80,9 @@ pub struct ActiveTransaction {
     pub undo_log: Vec<TxnUndoAction>,
     pub savepoints: Vec<Savepoint>,
     pub locked_tuples: Vec<TupleId>,
+    /// True after any statement fails inside this transaction (PostgreSQL `25P02` abort-on-error).
+    /// Cleared only by `ROLLBACK` or `ROLLBACK TO SAVEPOINT`.
+    pub aborted: bool,
 }
 
 /// Multi-Version Concurrency Control (MVCC) Transaction Manager.
@@ -89,6 +92,10 @@ pub struct ActiveTransaction {
 pub struct TransactionManager {
     next_txn_id: AtomicU64,
     clog: FxHashMap<TxnId, TxnStatus>,
+    /// All transactions with `1 <= txn_id < clog_committed_watermark` that are not explicitly
+    /// recorded in `clog` as `Aborted` are committed. Persisted inside Checkpoint v2 records
+    /// so WAL truncation can safely discard old `Commit` records without losing visibility!
+    clog_committed_watermark: TxnId,
     active: BTreeSet<TxnId>,
     /// Active tuple-level write locks (`TupleId -> holding TxnId`) for first-writer-wins conflict detection.
     row_locks: FxHashMap<TupleId, TxnId>,
@@ -105,6 +112,7 @@ impl TransactionManager {
         Self {
             next_txn_id: AtomicU64::new(start_txn_id.max(1)),
             clog: FxHashMap::default(),
+            clog_committed_watermark: 1,
             active: BTreeSet::new(),
             row_locks: FxHashMap::default(),
         }
@@ -117,14 +125,71 @@ impl TransactionManager {
         committed: impl IntoIterator<Item = TxnId>,
         aborted: impl IntoIterator<Item = TxnId>,
     ) {
+        self.restore_from_recovery_v2(max_txn_id, 1, committed, aborted);
+    }
+
+    /// Seed CLOG, committed watermark (from Checkpoint v2), and next_txn_id from ARIES recovery.
+    pub fn restore_from_recovery_v2(
+        &mut self,
+        max_txn_id: TxnId,
+        committed_watermark: TxnId,
+        committed: impl IntoIterator<Item = TxnId>,
+        aborted: impl IntoIterator<Item = TxnId>,
+    ) {
+        self.clog_committed_watermark = self
+            .clog_committed_watermark
+            .max(committed_watermark.max(1));
         for tx in committed {
             self.clog.insert(tx, TxnStatus::Committed);
         }
         for tx in aborted {
             self.clog.insert(tx, TxnStatus::Aborted);
         }
-        let next = max_txn_id.saturating_add(1).max(1);
+        let next = max_txn_id
+            .max(self.clog_committed_watermark.saturating_sub(1))
+            .saturating_add(1)
+            .max(1);
         self.next_txn_id.fetch_max(next, Ordering::AcqRel);
+    }
+
+    /// Number of currently active (in-flight) transactions.
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Current highest allocated transaction ID (`next_txn_id - 1`).
+    pub fn max_allocated_txn_id(&self) -> TxnId {
+        self.next_txn_id.load(Ordering::Acquire).saturating_sub(1)
+    }
+
+    /// Export compact CLOG snapshot `(max_txn_id, committed_watermark, aborted_txns)` for Checkpoint v2.
+    /// Every txn `< committed_watermark` not in `aborted_txns` is guaranteed Committed.
+    /// Requires no active transactions below `committed_watermark`.
+    pub fn export_clog_state(&self) -> (TxnId, TxnId, Vec<TxnId>) {
+        let next_id = self.next_txn_id.load(Ordering::Acquire);
+        let max_txn_id = next_id.saturating_sub(1);
+        let watermark = self.active.iter().next().copied().unwrap_or(next_id).max(1);
+        let mut aborted: Vec<TxnId> = self
+            .clog
+            .iter()
+            .filter_map(|(&tx, &st)| {
+                if st == TxnStatus::Aborted && tx < watermark {
+                    Some(tx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Also record any gap txns < watermark that were never committed (if above previous watermark).
+        // Any txn explicitly marked Active shouldn't be < watermark because watermark <= min(active).
+        for tx in self.clog_committed_watermark..watermark {
+            if self.status(tx) != TxnStatus::Committed && !aborted.contains(&tx) {
+                aborted.push(tx);
+            }
+        }
+        aborted.sort_unstable();
+        aborted.dedup();
+        (max_txn_id, watermark, aborted)
     }
 
     #[inline]
@@ -132,10 +197,14 @@ impl TransactionManager {
         if txn_id == 0 {
             return TxnStatus::Committed; // Bootstrap/frozen tuples
         }
-        self.clog
-            .get(&txn_id)
-            .copied()
-            .unwrap_or(TxnStatus::Aborted)
+        if let Some(&st) = self.clog.get(&txn_id) {
+            return st;
+        }
+        if txn_id < self.clog_committed_watermark {
+            TxnStatus::Committed
+        } else {
+            TxnStatus::Aborted
+        }
     }
 
     #[inline]
@@ -157,6 +226,7 @@ impl TransactionManager {
             undo_log: Vec::new(),
             savepoints: Vec::new(),
             locked_tuples: Vec::new(),
+            aborted: false,
         }
     }
 

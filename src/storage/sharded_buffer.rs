@@ -331,6 +331,92 @@ impl<S: PageStore> ShardedBufferPool<S> {
         dpt
     }
 
+    /// Recovery-aware page load for ARIES Redo/Undo (fixes K1):
+    /// - If the page is resident in the buffer pool, returns its current LSN.
+    /// - If missing on disk OR an all-zero sparse hole left by out-of-order dirty-page eviction
+    ///   of a higher `page_id` before crash, returns `Ok(None)` so WAL Redo initializes it cleanly.
+    /// - Any non-zero page on disk still goes through full `SlottedPage::from_bytes` + CRC32C check
+    ///   so real disk corruption (bit-flips) is never masked.
+    pub fn load_page_for_recovery(&self, page_id: u32) -> DqlResult<Option<u64>> {
+        let shard_lock = self.shard_for(page_id);
+        {
+            let shard = shard_lock.read().map_err(|_| {
+                dql_err!(
+                    ErrorCode::Internal,
+                    "sharded_buffer_pool::load_page_for_recovery",
+                    "shard lock poisoned"
+                )
+            })?;
+            if let Some(&slot_idx) = shard.page_table.get(&page_id) {
+                let frame = shard.frames[slot_idx].as_ref().unwrap();
+                return Ok(Some(frame.page.lsn()));
+            }
+        }
+        let Some(bytes) = self.store.load(page_id)? else {
+            return Ok(None);
+        };
+        if bytes.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        let page = SlottedPage::from_bytes(bytes)?;
+        let lsn = page.lsn();
+        let tick = self.next_tick();
+        let mut shard = shard_lock.write().map_err(|_| {
+            dql_err!(
+                ErrorCode::Internal,
+                "sharded_buffer_pool::load_page_for_recovery",
+                "shard lock poisoned"
+            )
+        })?;
+        if let Some(&existing) = shard.page_table.get(&page_id) {
+            return Ok(Some(shard.frames[existing].as_ref().unwrap().page.lsn()));
+        }
+        let slot_idx = self.acquire_slot(&mut shard)?;
+        shard.frames[slot_idx] = Some(ShardedFrame::new(page_id, page, false, 0, tick));
+        shard.page_table.insert(page_id, slot_idx);
+        Ok(Some(lsn))
+    }
+
+    /// Returns true if `page_id` is absent from RAM and either past EOF or an uninitialized all-zero hole on disk.
+    pub fn is_zero_hole_on_disk(&self, page_id: u32) -> DqlResult<bool> {
+        let shard_lock = self.shard_for(page_id);
+        {
+            let shard = shard_lock.read().map_err(|_| {
+                dql_err!(
+                    ErrorCode::Internal,
+                    "sharded_buffer_pool::is_zero_hole_on_disk",
+                    "shard lock poisoned"
+                )
+            })?;
+            if shard.page_table.contains_key(&page_id) {
+                return Ok(false);
+            }
+        }
+        match self.store.load(page_id)? {
+            None => Ok(true),
+            Some(bytes) => Ok(bytes.iter().all(|&b| b == 0)),
+        }
+    }
+
+    /// Evict specified pages from the buffer pool without flushing them (used by TRUNCATE/VACUUM/DROP TABLE).
+    pub fn drop_pages(&self, page_ids: &[u32]) -> DqlResult<()> {
+        for &pid in page_ids {
+            let shard_lock = self.shard_for(pid);
+            let mut shard = shard_lock.write().map_err(|_| {
+                dql_err!(
+                    ErrorCode::Internal,
+                    "sharded_buffer_pool::drop_pages",
+                    "shard lock poisoned"
+                )
+            })?;
+            if let Some(slot_idx) = shard.page_table.remove(&pid) {
+                shard.frames[slot_idx] = None;
+                shard.free_slots.push(slot_idx);
+            }
+        }
+        Ok(())
+    }
+
     pub fn flush_all(&self) -> DqlResult<()> {
         for shard_lock in &self.shards {
             let mut shard = shard_lock.write().map_err(|_| {

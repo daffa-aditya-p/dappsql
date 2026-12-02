@@ -16,6 +16,8 @@ pub struct DatabaseConfig {
     pub btree_order: usize,
     /// Per-operator memory budget (bytes) before Sort spills sorted runs to disk.
     pub work_mem: usize,
+    /// Hard per-query memory ceiling (bytes) for join/result materialization to prevent server OOM (0 = unlimited).
+    pub max_query_memory: usize,
     /// Number of worker threads for morsel-driven parallel scans (0 = auto-detect CPU cores).
     pub parallel_workers: usize,
     /// Maximum cached compiled query plans in the LRU plan cache.
@@ -38,6 +40,7 @@ impl Default for DatabaseConfig {
             vector_batch_size: 2048,
             btree_order: 64,
             work_mem: 64 * 1024 * 1024,
+            max_query_memory: 256 * 1024 * 1024,
             parallel_workers: 0,
             plan_cache_capacity: 512,
             vacuum_threshold: 0.20,

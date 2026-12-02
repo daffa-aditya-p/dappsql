@@ -33,6 +33,8 @@ pub enum WalRecordType {
     /// Physical page pruning by VACUUM. `redo_data` is a list of little-endian `u16` slot IDs
     /// that were removed before the page was compacted. Not part of any transaction (txn_id 0).
     PageVacuum = 10,
+    /// TOAST / overflow page write. `redo_data` is `[next_page_id: u32 LE][chunk_bytes...]`.
+    OverflowWrite = 11,
 }
 
 impl WalRecordType {
@@ -48,6 +50,7 @@ impl WalRecordType {
             8 => Ok(Self::Clr),
             9 => Ok(Self::PageInit),
             10 => Ok(Self::PageVacuum),
+            11 => Ok(Self::OverflowWrite),
             _ => Err(dql_err!(
                 ErrorCode::WalError,
                 "wal_record_type",
@@ -59,6 +62,7 @@ impl WalRecordType {
 }
 
 pub const WAL_RECORD_HEADER_SIZE: usize = 43;
+const CHECKPOINT_V2_MAGIC: u32 = 0x5632_434B;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalRecord {
@@ -172,12 +176,40 @@ impl WalRecord {
         out
     }
 
+    /// Encode ARIES Checkpoint v2 payload containing ATT, DPT, and compact CLOG state
+    /// `(max_txn_id, committed_watermark, aborted_txns)` so WAL truncation preserves MVCC visibility.
+    pub fn encode_checkpoint_payload_v2(
+        active_txns: &BTreeMap<u64, u64>,
+        dirty_pages: &FxHashMap<u32, u64>,
+        max_txn_id: u64,
+        committed_watermark: u64,
+        aborted_txns: &[u64],
+    ) -> Vec<u8> {
+        let mut out = Self::encode_checkpoint_payload(active_txns, dirty_pages);
+        out.extend_from_slice(&CHECKPOINT_V2_MAGIC.to_le_bytes());
+        out.extend_from_slice(&max_txn_id.to_le_bytes());
+        out.extend_from_slice(&committed_watermark.to_le_bytes());
+        out.extend_from_slice(&(aborted_txns.len() as u32).to_le_bytes());
+        for &tx in aborted_txns {
+            out.extend_from_slice(&tx.to_le_bytes());
+        }
+        out
+    }
+
     pub fn decode_checkpoint_payload(
         bytes: &[u8],
     ) -> DqlResult<(BTreeMap<u64, u64>, FxHashMap<u32, u64>)> {
+        let (att, dpt, _, _, _) = Self::decode_checkpoint_payload_v2(bytes)?;
+        Ok((att, dpt))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn decode_checkpoint_payload_v2(
+        bytes: &[u8],
+    ) -> DqlResult<(BTreeMap<u64, u64>, FxHashMap<u32, u64>, u64, u64, Vec<u64>)> {
         let mut cursor = 0usize;
         if bytes.len() < 4 {
-            return Ok((BTreeMap::new(), FxHashMap::default()));
+            return Ok((BTreeMap::new(), FxHashMap::default(), 0, 1, Vec::new()));
         }
         let att_len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
         cursor += 4;
@@ -218,7 +250,39 @@ impl WalRecord {
             cursor += 12;
             dirty_pages.insert(page_id, rec_lsn);
         }
-        Ok((active_txns, dirty_pages))
+        let mut max_txn_id = 0u64;
+        let mut committed_watermark = 1u64;
+        let mut aborted_txns = Vec::new();
+        if cursor + 24 <= bytes.len() {
+            let magic = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+            if magic == CHECKPOINT_V2_MAGIC {
+                cursor += 4;
+                max_txn_id = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                cursor += 8;
+                committed_watermark =
+                    u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                cursor += 8;
+                let aborted_len =
+                    u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                cursor += 4;
+                if cursor + aborted_len * 8 <= bytes.len() {
+                    aborted_txns.reserve(aborted_len);
+                    for _ in 0..aborted_len {
+                        aborted_txns.push(u64::from_le_bytes(
+                            bytes[cursor..cursor + 8].try_into().unwrap(),
+                        ));
+                        cursor += 8;
+                    }
+                }
+            }
+        }
+        Ok((
+            active_txns,
+            dirty_pages,
+            max_txn_id,
+            committed_watermark,
+            aborted_txns,
+        ))
     }
 
     /// Encode a list of vacuumed `slot_id`s for a `PageVacuum` WAL record.
@@ -246,6 +310,27 @@ impl WalRecord {
         }
         Ok(out)
     }
+
+    /// Encode an `OverflowWrite` payload: `[next_page_id: u32 LE][chunk_bytes...]`.
+    pub fn encode_overflow_payload(next_page_id: u32, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + chunk.len());
+        out.extend_from_slice(&next_page_id.to_le_bytes());
+        out.extend_from_slice(chunk);
+        out
+    }
+
+    /// Decode an `OverflowWrite` payload into `(next_page_id, chunk_slice)`.
+    pub fn decode_overflow_payload(bytes: &[u8]) -> DqlResult<(u32, &[u8])> {
+        if bytes.len() < 4 {
+            return Err(dql_err!(
+                ErrorCode::WalError,
+                "wal::decode_overflow",
+                "truncated overflow payload"
+            ));
+        }
+        let next_page_id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        Ok((next_page_id, &bytes[4..]))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -254,6 +339,8 @@ pub struct RecoveryState {
     pub active_txns: BTreeMap<u64, u64>,
     pub committed_txns: HashSet<u64>,
     pub aborted_txns: HashSet<u64>,
+    /// All transactions `< committed_watermark` not in `aborted_txns` are committed (Checkpoint v2).
+    pub committed_watermark: u64,
     /// Dirty page table: `page_id -> rec_lsn` (earliest LSN that dirtied the page).
     pub dirty_pages: FxHashMap<u32, u64>,
     pub max_txn_id: u64,
@@ -291,6 +378,8 @@ struct PendingWrite {
     sync: bool,
     ack: Option<mpsc::SyncSender<DqlResult<u64>>>,
     lsn: u64,
+    /// When true, atomically replace the WAL file with only `bytes` (Checkpoint WAL truncation).
+    truncate_replace: bool,
 }
 
 impl WalManager {
@@ -357,6 +446,7 @@ impl WalManager {
             sync: false,
             ack: None,
             lsn,
+            truncate_replace: false,
         });
         self.shared.condvar.notify_one();
         Ok(lsn)
@@ -383,6 +473,7 @@ impl WalManager {
                 sync: self.sync_on_commit,
                 ack: Some(tx),
                 lsn,
+                truncate_replace: false,
             });
             self.shared.condvar.notify_one();
             lsn
@@ -413,6 +504,7 @@ impl WalManager {
                 sync: true,
                 ack: Some(tx),
                 lsn: current_lsn,
+                truncate_replace: false,
             });
             self.shared.condvar.notify_one();
         }
@@ -445,6 +537,98 @@ impl WalManager {
         })
     }
 
+    /// Append a Checkpoint v2 record (carrying CLOG watermark & aborted list) without truncating.
+    pub fn write_checkpoint_v2(
+        &self,
+        active_txns: &BTreeMap<u64, u64>,
+        dirty_pages: &FxHashMap<u32, u64>,
+        max_txn_id: u64,
+        committed_watermark: u64,
+        aborted_txns: &[u64],
+    ) -> DqlResult<u64> {
+        let payload = WalRecord::encode_checkpoint_payload_v2(
+            active_txns,
+            dirty_pages,
+            max_txn_id,
+            committed_watermark,
+            aborted_txns,
+        );
+        self.append_and_flush(WalRecord {
+            lsn: 0,
+            prev_lsn: 0,
+            txn_id: 0,
+            record_type: WalRecordType::Checkpoint,
+            table_id: 0,
+            page_id: 0,
+            slot_id: 0,
+            redo_data: payload,
+            undo_data: Vec::new(),
+            checksum: 0,
+        })
+    }
+
+    /// Atomically replace the WAL file with a single Checkpoint v2 record after all dirty pages
+    /// have been flushed to `pages.db` and no active transactions remain (T8 WAL reclamation).
+    /// Preserves monotonic LSN numbering and full MVCC CLOG visibility across restarts.
+    pub fn truncate_to_checkpoint(
+        &self,
+        active_txns: &BTreeMap<u64, u64>,
+        dirty_pages: &FxHashMap<u32, u64>,
+        max_txn_id: u64,
+        committed_watermark: u64,
+        aborted_txns: &[u64],
+    ) -> DqlResult<u64> {
+        self.flush()?;
+        let payload = WalRecord::encode_checkpoint_payload_v2(
+            active_txns,
+            dirty_pages,
+            max_txn_id,
+            committed_watermark,
+            aborted_txns,
+        );
+        let (tx, rx) = mpsc::sync_channel(1);
+        let lsn = {
+            let mut state = self.shared.mutex.lock().map_err(|_| {
+                dql_err!(
+                    ErrorCode::Internal,
+                    "wal_manager::truncate_to_checkpoint",
+                    "lock poisoned"
+                )
+            })?;
+            let lsn = state.next_lsn;
+            state.next_lsn += 1;
+            let rec = WalRecord {
+                lsn,
+                prev_lsn: 0,
+                txn_id: 0,
+                record_type: WalRecordType::Checkpoint,
+                table_id: 0,
+                page_id: 0,
+                slot_id: 0,
+                redo_data: payload,
+                undo_data: Vec::new(),
+                checksum: 0,
+            };
+            state.queue.push(PendingWrite {
+                bytes: rec.encode(),
+                sync: true,
+                ack: Some(tx),
+                lsn,
+                truncate_replace: true,
+            });
+            self.shared.condvar.notify_one();
+            lsn
+        };
+        rx.recv().map_err(|_| {
+            dql_err!(
+                ErrorCode::WalError,
+                "wal_manager::truncate_to_checkpoint",
+                "writer thread stopped"
+            )
+        })??;
+        Ok(lsn)
+    }
+
     pub fn read_all(&self) -> DqlResult<Vec<WalRecord>> {
         self.flush()?;
         let (records, _) = read_valid_records_and_repair(&self.path)?;
@@ -457,10 +641,11 @@ impl WalManager {
         let (records, truncated_tail_bytes) = read_valid_records_and_repair(&self.path)?;
         let mut state = RecoveryState {
             truncated_tail_bytes,
+            committed_watermark: 1,
             ..RecoveryState::default()
         };
 
-        // Find last valid checkpoint to seed ATT & DPT (or scan from beginning).
+        // Find last valid checkpoint to seed ATT, DPT, and CLOG watermark (or scan from beginning).
         let mut start_idx = 0usize;
         for (idx, rec) in records.iter().enumerate() {
             state.max_txn_id = state.max_txn_id.max(rec.txn_id);
@@ -471,10 +656,16 @@ impl WalManager {
                 state.aborted_txns.insert(rec.txn_id);
             }
             if rec.record_type == WalRecordType::Checkpoint
-                && let Ok((att, dpt)) = WalRecord::decode_checkpoint_payload(&rec.redo_data)
+                && let Ok((att, dpt, ck_max_txn, ck_watermark, ck_aborted)) =
+                    WalRecord::decode_checkpoint_payload_v2(&rec.redo_data)
             {
                 state.active_txns = att;
                 state.dirty_pages = dpt;
+                state.max_txn_id = state.max_txn_id.max(ck_max_txn);
+                state.committed_watermark = state.committed_watermark.max(ck_watermark.max(1));
+                for tx in ck_aborted {
+                    state.aborted_txns.insert(tx);
+                }
                 start_idx = idx + 1;
             }
         }
@@ -507,7 +698,9 @@ impl WalManager {
                             .or_insert(record.lsn);
                     }
                 }
-                WalRecordType::PageInit | WalRecordType::PageVacuum => {
+                WalRecordType::PageInit
+                | WalRecordType::PageVacuum
+                | WalRecordType::OverflowWrite => {
                     if record.page_id != 0 {
                         state
                             .dirty_pages
@@ -554,14 +747,30 @@ impl WalManager {
             }
             match rec.record_type {
                 WalRecordType::PageInit => {
-                    let exists = pool.with_page(rec.page_id, |_| Ok(()))?.is_some();
-                    if !exists {
+                    let existing_lsn = pool.load_page_for_recovery(rec.page_id)?;
+                    if existing_lsn.is_none_or(|lsn| lsn < rec.lsn) {
                         let mut page =
                             SlottedPage::new(rec.page_id, PageType::Data, rec.table_id, page_size)?;
                         page.set_lsn(rec.lsn)?;
                         pool.insert_page(page)?;
                         state.redo_applied += 1;
                     }
+                }
+                WalRecordType::OverflowWrite => {
+                    if rec.page_id == 0 {
+                        continue;
+                    }
+                    let existing_lsn = pool.load_page_for_recovery(rec.page_id)?;
+                    if existing_lsn.is_some_and(|lsn| lsn >= rec.lsn) {
+                        continue;
+                    }
+                    let (next_page_id, chunk) = WalRecord::decode_overflow_payload(&rec.redo_data)?;
+                    let mut page =
+                        SlottedPage::new(rec.page_id, PageType::Overflow, rec.table_id, page_size)?;
+                    page.write_overflow_chunk(chunk, next_page_id)?;
+                    page.set_lsn(rec.lsn)?;
+                    pool.insert_page(page)?;
+                    state.redo_applied += 1;
                 }
                 WalRecordType::Insert
                 | WalRecordType::Update
@@ -571,14 +780,19 @@ impl WalManager {
                     if rec.page_id == 0 {
                         continue;
                     }
-                    // Ensure page exists (it might have been allocated right before crash).
-                    let exists = pool.with_page(rec.page_id, |_| Ok(()))?.is_some();
-                    if !exists {
-                        let page =
-                            SlottedPage::new(rec.page_id, PageType::Data, rec.table_id, page_size)?;
-                        pool.insert_page(page)?;
-                    }
-                    let page_lsn = pool.with_page(rec.page_id, |p| Ok(p.lsn()))?.unwrap_or(0);
+                    let page_lsn = match pool.load_page_for_recovery(rec.page_id)? {
+                        Some(lsn) => lsn,
+                        None => {
+                            let page = SlottedPage::new(
+                                rec.page_id,
+                                PageType::Data,
+                                rec.table_id,
+                                page_size,
+                            )?;
+                            pool.insert_page(page)?;
+                            0
+                        }
+                    };
                     if page_lsn >= rec.lsn {
                         continue; // Already reflected on disk!
                     }
@@ -622,8 +836,7 @@ impl WalManager {
                             checksum: 0,
                         })?;
                         last_clr_lsn = clr_lsn;
-                        let exists = pool.with_page(rec.page_id, |_| Ok(()))?.is_some();
-                        if exists {
+                        if pool.load_page_for_recovery(rec.page_id)?.is_some() {
                             pool.with_page_mut(rec.page_id, |page| {
                                 apply_undo_to_page(page, rec)?;
                                 page.set_lsn(clr_lsn)?;
@@ -683,13 +896,30 @@ impl WalManager {
             }
             match rec.record_type {
                 WalRecordType::PageInit => {
-                    if pool.with_page(rec.page_id, |_| Ok(()))?.is_none() {
+                    let existing_lsn = pool.load_page_for_recovery(rec.page_id)?;
+                    if existing_lsn.is_none_or(|lsn| lsn < rec.lsn) {
                         let mut page =
                             SlottedPage::new(rec.page_id, PageType::Data, rec.table_id, page_size)?;
                         page.set_lsn(rec.lsn)?;
                         pool.insert_page(page)?;
                         state.redo_applied += 1;
                     }
+                }
+                WalRecordType::OverflowWrite => {
+                    if rec.page_id == 0 {
+                        continue;
+                    }
+                    let existing_lsn = pool.load_page_for_recovery(rec.page_id)?;
+                    if existing_lsn.is_some_and(|lsn| lsn >= rec.lsn) {
+                        continue;
+                    }
+                    let (next_page_id, chunk) = WalRecord::decode_overflow_payload(&rec.redo_data)?;
+                    let mut page =
+                        SlottedPage::new(rec.page_id, PageType::Overflow, rec.table_id, page_size)?;
+                    page.write_overflow_chunk(chunk, next_page_id)?;
+                    page.set_lsn(rec.lsn)?;
+                    pool.insert_page(page)?;
+                    state.redo_applied += 1;
                 }
                 WalRecordType::Insert
                 | WalRecordType::Update
@@ -699,12 +929,19 @@ impl WalManager {
                     if rec.page_id == 0 {
                         continue;
                     }
-                    if pool.with_page(rec.page_id, |_| Ok(()))?.is_none() {
-                        let page =
-                            SlottedPage::new(rec.page_id, PageType::Data, rec.table_id, page_size)?;
-                        pool.insert_page(page)?;
-                    }
-                    let page_lsn = pool.with_page(rec.page_id, |p| Ok(p.lsn()))?.unwrap_or(0);
+                    let page_lsn = match pool.load_page_for_recovery(rec.page_id)? {
+                        Some(lsn) => lsn,
+                        None => {
+                            let page = SlottedPage::new(
+                                rec.page_id,
+                                PageType::Data,
+                                rec.table_id,
+                                page_size,
+                            )?;
+                            pool.insert_page(page)?;
+                            0
+                        }
+                    };
                     if page_lsn >= rec.lsn {
                         continue;
                     }
@@ -748,7 +985,7 @@ impl WalManager {
                             checksum: 0,
                         })?;
                         last_clr_lsn = clr_lsn;
-                        if pool.with_page(rec.page_id, |_| Ok(()))?.is_some() {
+                        if pool.load_page_for_recovery(rec.page_id)?.is_some() {
                             pool.with_page_mut(rec.page_id, |page| {
                                 apply_undo_to_page(page, rec)?;
                                 page.set_lsn(clr_lsn)?;
@@ -854,14 +1091,25 @@ impl Drop for WalManager {
     }
 }
 
-fn writer_loop(path: PathBuf, shared: Arc<SharedState>, flushed_lsn: Arc<AtomicU64>) {
-    let mut file = match OpenOptions::new()
+fn open_wal_append(path: &Path) -> DqlResult<File> {
+    OpenOptions::new()
         .create(true)
         .append(true)
         .read(true)
-        .open(&path)
-    {
-        Ok(file) => file,
+        .open(path)
+        .map_err(|err| {
+            dql_err!(
+                ErrorCode::WalError,
+                "wal_writer::open",
+                "open wal failed: {}",
+                err
+            )
+        })
+}
+
+fn writer_loop(path: PathBuf, shared: Arc<SharedState>, flushed_lsn: Arc<AtomicU64>) {
+    let mut file = match open_wal_append(&path) {
+        Ok(file) => Some(file),
         Err(_) => return,
     };
     loop {
@@ -881,22 +1129,118 @@ fn writer_loop(path: PathBuf, shared: Arc<SharedState>, flushed_lsn: Arc<AtomicU
             }
             std::mem::take(&mut state.queue)
         };
-        let needs_sync = batch.iter().any(|p| p.sync);
-        let max_lsn = batch.iter().map(|p| p.lsn).max().unwrap_or(0);
-        let result = write_batch(&mut file, &batch, needs_sync);
-        if result.is_ok() && max_lsn > 0 {
-            flushed_lsn.fetch_max(max_lsn, Ordering::Release);
-        }
-        for pending in batch {
-            if let Some(ack) = pending.ack {
-                let send_result = result
-                    .as_ref()
-                    .map(|_| pending.lsn)
-                    .map_err(|err| err.clone());
-                let _ = ack.send(send_result);
+        let has_truncate = batch.iter().any(|p| p.truncate_replace);
+        if !has_truncate {
+            let needs_sync = batch.iter().any(|p| p.sync);
+            let max_lsn = batch.iter().map(|p| p.lsn).max().unwrap_or(0);
+            let result = match file.as_mut() {
+                Some(f) => write_batch(f, &batch, needs_sync),
+                None => Err(dql_err!(
+                    ErrorCode::WalError,
+                    "wal_writer",
+                    "wal file handle closed"
+                )),
+            };
+            if result.is_ok() && max_lsn > 0 {
+                flushed_lsn.fetch_max(max_lsn, Ordering::Release);
+            }
+            for pending in batch {
+                if let Some(ack) = pending.ack {
+                    let send_result = result
+                        .as_ref()
+                        .map(|_| pending.lsn)
+                        .map_err(|err| err.clone());
+                    let _ = ack.send(send_result);
+                }
+            }
+        } else {
+            // Process items sequentially around atomic WAL file rotation so Windows and Unix
+            // both close the old handle cleanly before atomic replace and reopen for trailing writes.
+            for pending in batch {
+                let res = if pending.truncate_replace {
+                    drop(file.take());
+                    let replace_res = replace_wal_file_atomic(&path, &pending.bytes);
+                    match replace_res {
+                        Ok(()) => match open_wal_append(&path) {
+                            Ok(reopened) => {
+                                file = Some(reopened);
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        },
+                        Err(err) => {
+                            file = open_wal_append(&path).ok();
+                            Err(err)
+                        }
+                    }
+                } else {
+                    match file.as_mut() {
+                        Some(f) => write_batch(f, std::slice::from_ref(&pending), pending.sync),
+                        None => Err(dql_err!(
+                            ErrorCode::WalError,
+                            "wal_writer",
+                            "wal file handle closed"
+                        )),
+                    }
+                };
+                if res.is_ok() && pending.lsn > 0 {
+                    flushed_lsn.fetch_max(pending.lsn, Ordering::Release);
+                }
+                if let Some(ack) = pending.ack {
+                    let send_result = res.map(|_| pending.lsn);
+                    let _ = ack.send(send_result);
+                }
             }
         }
     }
+}
+
+fn replace_wal_file_atomic(path: &Path, bytes: &[u8]) -> DqlResult<()> {
+    let tmp = path.with_extension("wal.tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|err| {
+                dql_err!(
+                    ErrorCode::WalError,
+                    "wal_writer::truncate",
+                    "open tmp wal failed: {}",
+                    err
+                )
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(bytes).map_err(|err| {
+            dql_err!(
+                ErrorCode::WalError,
+                "wal_writer::truncate",
+                "write tmp wal failed: {}",
+                err
+            )
+        })?;
+        f.sync_data().map_err(|err| {
+            dql_err!(
+                ErrorCode::WalError,
+                "wal_writer::truncate",
+                "sync tmp wal failed: {}",
+                err
+            )
+        })?;
+    }
+    crate::storage::disk::replace_file_atomic(&tmp, path).map_err(|err| {
+        dql_err!(
+            ErrorCode::WalError,
+            "wal_writer::truncate",
+            "rename tmp wal failed: {}",
+            err
+        )
+    })
 }
 
 fn write_batch(file: &mut File, batch: &[PendingWrite], sync: bool) -> DqlResult<()> {

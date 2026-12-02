@@ -211,6 +211,61 @@ impl SlottedPage {
     }
 
     #[inline]
+    pub fn page_type(&self) -> DqlResult<PageType> {
+        PageType::from_u16(u16::from_le_bytes([self.bytes[8], self.bytes[9]]))
+    }
+
+    /// Maximum single-record byte length that fits inline inside an empty data page.
+    #[inline]
+    pub fn max_inline_record_size(&self) -> usize {
+        self.page_size.saturating_sub(PAGE_HEADER_SIZE + SLOT_SIZE)
+    }
+
+    /// Maximum raw payload bytes stored per `PageType::Overflow` page.
+    #[inline]
+    pub const fn max_overflow_chunk_size(page_size: usize) -> usize {
+        page_size.saturating_sub(PAGE_HEADER_SIZE)
+    }
+
+    /// Write a raw overflow chunk and forward link (`next_page_id`) into a `PageType::Overflow` page.
+    pub fn write_overflow_chunk(&mut self, chunk: &[u8], next_page_id: u32) -> DqlResult<()> {
+        let cap = Self::max_overflow_chunk_size(self.page_size);
+        if chunk.len() > cap {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "slotted_page::write_overflow_chunk",
+                "overflow chunk {} exceeds page capacity {}",
+                chunk.len(),
+                cap
+            ));
+        }
+        self.bytes[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
+        self.bytes[PAGE_HEADER_SIZE + chunk.len()..self.page_size].fill(0);
+        // Header fields: slot_count = 0, live_count = chunk byte length, free_space_offset = page_size.
+        self.bytes[10..12].copy_from_slice(&(self.page_size as u16).to_le_bytes());
+        self.bytes[12..14].copy_from_slice(&0u16.to_le_bytes());
+        self.bytes[14..16].copy_from_slice(&(chunk.len() as u16).to_le_bytes());
+        self.bytes[24..28].copy_from_slice(&next_page_id.to_le_bytes());
+        self.checksum_dirty = true;
+        Ok(())
+    }
+
+    /// Read `(chunk_bytes, next_page_id)` from a `PageType::Overflow` page.
+    pub fn read_overflow_chunk(&self) -> DqlResult<(&[u8], u32)> {
+        let chunk_len = self.live_count() as usize;
+        let end = PAGE_HEADER_SIZE + chunk_len;
+        if end > self.page_size {
+            return Err(dql_err!(
+                ErrorCode::StorageError,
+                "slotted_page::read_overflow_chunk",
+                "corrupted overflow chunk length {}",
+                chunk_len
+            ));
+        }
+        Ok((&self.bytes[PAGE_HEADER_SIZE..end], self.next_page_id()))
+    }
+
+    #[inline]
     pub fn slot_count(&self) -> u16 {
         u16::from_le_bytes([self.bytes[12], self.bytes[13]])
     }

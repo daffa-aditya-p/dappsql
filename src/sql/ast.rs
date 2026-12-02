@@ -175,6 +175,7 @@ pub struct ColumnDef {
     pub location: SourceLocation,
     pub name: String,
     pub data_type: DataType,
+    pub max_len: Option<u32>,
     pub nullable: bool,
     pub default_value: Option<Expr>,
     pub is_primary_key: bool,
@@ -564,7 +565,12 @@ impl Expr {
                 let args: Vec<String> = f.args.iter().map(Expr::to_sql).collect();
                 format!("{}({}{})", f.name, distinct, args.join(", "))
             }
-            Expr::Cast(c) => format!("CAST({} AS {})", c.expr.to_sql(), c.data_type.type_name()),
+            Expr::Cast(c) => match c.max_len {
+                Some(n) if c.data_type == DataType::Text => {
+                    format!("CAST({} AS VARCHAR({}))", c.expr.to_sql(), n)
+                }
+                _ => format!("CAST({} AS {})", c.expr.to_sql(), c.data_type.type_name()),
+            },
             Expr::Between(b) => {
                 let not = if b.negated { "NOT " } else { "" };
                 format!(
@@ -683,6 +689,7 @@ pub struct CastExpr {
     pub location: SourceLocation,
     pub expr: Box<Expr>,
     pub data_type: DataType,
+    pub max_len: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -773,4 +780,5 @@ pub struct VacuumStmt {
     pub node_type: AstNodeType,
     pub location: SourceLocation,
     pub table: Option<ObjectName>,
+    pub full: bool,
 }

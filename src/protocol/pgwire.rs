@@ -2,7 +2,7 @@ use std::{
     io::{BufReader, BufWriter, Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
@@ -33,8 +33,23 @@ const PG_EPOCH_DAYS: i32 = 10_957;
 /// Microseconds between Unix epoch (1970-01-01) and PostgreSQL epoch (2000-01-01 00:00:00 UTC).
 const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
 
+type CancelMap = Arc<RwLock<FxHashMap<(u32, u32), Arc<AtomicBool>>>>;
+
+struct CancelRegistrationGuard {
+    map: CancelMap,
+    key: (u32, u32),
+}
+
+impl Drop for CancelRegistrationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.write() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 /// Multi-client PostgreSQL Wire Protocol v3.0 Server with RFC 7677 SCRAM-SHA-256 authentication,
-/// RBAC enforcement, anti-enumeration dummy challenges, and per-(IP, user) brute-force throttling.
+/// RBAC enforcement, anti-enumeration dummy challenges, live CancelRequest routing, and per-(IP, user) brute-force throttling.
 /// Compatible with `psql`, `psycopg`, Node `pg`, Go `pgx`, and Rust `tokio-postgres`.
 pub struct PgWireServer {
     db: Database,
@@ -44,6 +59,7 @@ pub struct PgWireServer {
     active_conns: Arc<AtomicU32>,
     max_conns: u32,
     throttle: Arc<AuthThrottle>,
+    active_cancels: CancelMap,
 }
 
 impl PgWireServer {
@@ -68,6 +84,7 @@ impl PgWireServer {
             active_conns: Arc::new(AtomicU32::new(0)),
             max_conns: max_conns.max(1),
             throttle: Arc::new(AuthThrottle::new()),
+            active_cancels: Arc::new(RwLock::new(FxHashMap::default())),
         })
     }
 
@@ -109,10 +126,11 @@ impl PgWireServer {
                     let db = self.db.clone();
                     let active = Arc::clone(&self.active_conns);
                     let throttle = Arc::clone(&self.throttle);
+                    let active_cancels = Arc::clone(&self.active_cancels);
                     let pid = next_pid;
                     next_pid = next_pid.wrapping_add(1);
                     thread::spawn(move || {
-                        let _ = handle_connection(stream, peer, db, pid, throttle);
+                        let _ = handle_connection(stream, peer, db, pid, throttle, active_cancels);
                         active.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
@@ -139,6 +157,7 @@ impl PgWireServer {
             self.db.clone(),
             1000,
             Arc::clone(&self.throttle),
+            Arc::clone(&self.active_cancels),
         )
     }
 }
@@ -173,6 +192,7 @@ fn handle_connection(
     db: Database,
     backend_pid: u32,
     throttle: Arc<AuthThrottle>,
+    active_cancels: CancelMap,
 ) -> DqlResult<()> {
     // Bound unauthenticated handshake reads so slowloris sockets cannot hold threads forever.
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -212,6 +232,15 @@ fn handle_connection(
             continue;
         }
         if code == CANCEL_REQUEST_CODE {
+            if body.len() >= 12 {
+                let target_pid = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                let target_key = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
+                if let Ok(map) = active_cancels.read()
+                    && let Some(flag) = map.get(&(target_pid, target_key))
+                {
+                    flag.store(true, Ordering::Release);
+                }
+            }
             return Ok(());
         }
         if code != PROTOCOL_V3 {
@@ -310,6 +339,16 @@ fn handle_connection(
         backend_pid.wrapping_mul(0x9E37_79B9)
     };
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    session.set_cancel_flag(Arc::clone(&cancel_flag));
+    if let Ok(mut map) = active_cancels.write() {
+        map.insert((backend_pid, backend_secret), Arc::clone(&cancel_flag));
+    }
+    let _cancel_guard = CancelRegistrationGuard {
+        map: Arc::clone(&active_cancels),
+        key: (backend_pid, backend_secret),
+    };
+
     // Send Server Parameters + BackendKeyData + ReadyForQuery
     write_param_status(
         &mut writer,
@@ -365,6 +404,7 @@ fn handle_connection(
                 if sql.trim().is_empty() {
                     write_empty_query(&mut writer)?;
                 } else {
+                    cancel_flag.store(false, Ordering::Release);
                     match session.execute(&sql) {
                         Ok(results) => {
                             if results.is_empty() {
@@ -530,6 +570,7 @@ fn handle_connection(
                     if portal.sql.trim().is_empty() {
                         write_empty_query(&mut writer)?;
                     } else {
+                        cancel_flag.store(false, Ordering::Release);
                         match session.execute_params(&portal.sql, &portal.params) {
                             Ok(results) => {
                                 if results.is_empty() {
@@ -1469,7 +1510,13 @@ fn pg_type_modifier(dt: &DataType) -> i32 {
 }
 
 fn txn_status_byte(session: &Session) -> u8 {
-    if session.in_transaction() { b'T' } else { b'I' }
+    if session.in_aborted_transaction() {
+        b'E'
+    } else if session.in_transaction() {
+        b'T'
+    } else {
+        b'I'
+    }
 }
 
 fn write_query_result<W: Write>(

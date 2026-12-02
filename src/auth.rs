@@ -542,7 +542,7 @@ struct FailureEntry {
 }
 
 /// Lightweight in-memory exponential-backoff brute-force throttle.
-/// Zero overhead on valid logins; activates bounded delay after 5 consecutive failures.
+/// Zero overhead on valid logins; activates bounded exponential delay after 3 consecutive failures.
 #[derive(Debug, Default)]
 pub struct AuthThrottle {
     entries: Mutex<HashMap<(IpAddr, String), FailureEntry>>,
@@ -550,8 +550,8 @@ pub struct AuthThrottle {
 
 impl AuthThrottle {
     const WINDOW: Duration = Duration::from_secs(300);
-    const FREE_ATTEMPTS: u32 = 5;
-    const MAX_BACKOFF_MS: u64 = 2000;
+    const FREE_ATTEMPTS: u32 = 3;
+    const MAX_BACKOFF_MS: u64 = 3200;
 
     pub fn new() -> Self {
         Self::default()
